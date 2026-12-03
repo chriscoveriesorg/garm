@@ -124,10 +124,10 @@ index 88993a5a..fa98da5d 100644
  	ListAllScaleSetJobs(ctx context.Context) ([]params.ScaleSetJob, error)
 diff --git a/database/sql/fleet_events.go b/database/sql/fleet_events.go
 new file mode 100644
-index 00000000..c4c7936c
+index 00000000..da383ec3
 --- /dev/null
 +++ b/database/sql/fleet_events.go
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,101 @@
 +package sql
 +
 +import (
@@ -153,6 +153,17 @@ index 00000000..c4c7936c
 +// scale set job row or its retention window.
 +func (s *sqlDatabase) AppendScaleSetJobEvents(ctx context.Context, set params.ScaleSet, messageID int64, jobs []params.ScaleSetJobMessage) error {
 +	events := make([]fleetevents.Event, 0, len(jobs))
++	if jobs == nil {
++		// Record the source address and the kind of loss, never the malformed
++		// body or an error string that may contain its bytes.
++		events = append(events, fleetevents.Event{
++			Kind:      "job_message_gap",
++			SetID:     set.ID,
++			SetName:   set.Name,
++			Provider:  set.ProviderName,
++			MessageID: messageID,
++		})
++	}
 +	for index, job := range jobs {
 +		var kind string
 +		switch job.MessageType {
@@ -220,10 +231,10 @@ index 00000000..c4c7936c
 +}
 diff --git a/database/sql/fleet_events_test.go b/database/sql/fleet_events_test.go
 new file mode 100644
-index 00000000..a7276aa9
+index 00000000..86672fa5
 --- /dev/null
 +++ b/database/sql/fleet_events_test.go
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,151 @@
 +package sql
 +
 +import (
@@ -237,6 +248,7 @@ index 00000000..a7276aa9
 +	"gorm.io/driver/sqlite"
 +	"gorm.io/gorm"
 +
++	"github.com/cloudbase/garm/config"
 +	"github.com/cloudbase/garm/internal/fleetevents"
 +	"github.com/cloudbase/garm/params"
 +)
@@ -251,9 +263,18 @@ index 00000000..a7276aa9
 +	require.Len(t, captured, 3)
 +
 +	path := filepath.Join(t.TempDir(), "garm.db")
++	configured := config.SQLite{DBFile: path}
++	dsn, err := configured.ConnectionString()
++	require.NoError(t, err)
 +	open := func() *gorm.DB {
-+		conn, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
++		conn, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 +		require.NoError(t, err)
++		var mode string
++		require.NoError(t, conn.Raw("PRAGMA journal_mode").Scan(&mode).Error)
++		require.Equal(t, "wal", mode)
++		var synchronous int
++		require.NoError(t, conn.Raw("PRAGMA synchronous").Scan(&synchronous).Error)
++		require.Equal(t, 2, synchronous)
 +		return conn
 +	}
 +	closeDB := func(conn *gorm.DB) {
@@ -263,6 +284,9 @@ index 00000000..a7276aa9
 +	}
 +	ctx := context.Background()
 +	set := params.ScaleSet{ID: 26}
++	assignedWithLabels := captured[0]
++	// Begin with the journal projection, which omitted request labels.
++	captured[0].RequestLabels = nil
 +	first := open()
 +	require.NoError(t, fleetevents.InitSchema(first))
 +	store := &sqlDatabase{conn: first}
@@ -312,6 +336,27 @@ index 00000000..a7276aa9
 +	require.NoError(t, store.AppendScaleSetJobEvents(ctx, set, 1, captured))
 +	require.Equal(t, want, read(0))
 +	require.Empty(t, read(3))
++
++	require.NotEmpty(t, assignedWithLabels.RequestLabels)
++	require.NoError(t, store.AppendScaleSetJobEvents(ctx, set, 2, []params.ScaleSetJobMessage{assignedWithLabels}))
++	enriched := read(3)
++	require.Len(t, enriched, 1)
++	var fact fleetevents.Event
++	require.NoError(t, json.Unmarshal([]byte(enriched[0].Payload), &fact))
++	require.Equal(t, assignedWithLabels.RequestLabels, fact.Labels)
++	require.NoError(t, store.AppendScaleSetJobEvents(ctx, set, 3, []params.ScaleSetJobMessage{assignedWithLabels}))
++	require.Equal(t, enriched, read(3))
++
++	require.NoError(t, store.AppendScaleSetJobEvents(ctx, set, 4, nil))
++	gaps := read(4)
++	require.Len(t, gaps, 1)
++	var gap fleetevents.Event
++	require.NoError(t, json.Unmarshal([]byte(gaps[0].Payload), &gap))
++	require.Equal(t, "job_message_gap", gap.Kind)
++	require.EqualValues(t, 4, gap.MessageID)
++	require.Empty(t, gap.JobID)
++	require.NoError(t, store.AppendScaleSetJobEvents(ctx, set, 4, nil))
++	require.Equal(t, gaps, read(4))
 +}
 +
 +func (s *InstancesTestSuite) TestFleetEventRunnerLifecycle() {
@@ -488,14 +533,19 @@ index 9851ee5a..63d591e1 100644
  // migrateDB brings the schema up to date using schemaConn, then seeds default
 diff --git a/database/sql/testdata/fleet-events-capture.json b/database/sql/testdata/fleet-events-capture.json
 new file mode 100644
-index 00000000..43fbbed0
+index 00000000..b67574a5
 --- /dev/null
 +++ b/database/sql/testdata/fleet-events-capture.json
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,26 @@
 +[
 +  {
 +    "jobId": "748d8b01-63e5-5ca3-abe6-4c89954cdde6",
 +    "messageType": "JobAssigned",
++    "requestLabels": [
++      "self-hosted",
++      "bosn",
++      "rust"
++    ],
 +    "scaleSetAssignTime": "2026-12-02T17:36:41.043Z"
 +  },
 +  {
@@ -515,10 +565,10 @@ index 00000000..43fbbed0
 +]
 diff --git a/internal/fleetevents/events.go b/internal/fleetevents/events.go
 new file mode 100644
-index 00000000..881aa490
+index 00000000..2532c7e6
 --- /dev/null
 +++ b/internal/fleetevents/events.go
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,144 @@
 +// Package fleetevents stores typed controller observations apart from GARM's
 +// expiring job and runner tables.
 +package fleetevents
@@ -625,8 +675,6 @@ index 00000000..881aa490
 +			identity := event
 +			identity.SetName = ""
 +			identity.Provider = ""
-+			identity.Repository = ""
-+			identity.Labels = nil
 +			if event.JobID != "" {
 +				identity.MessageID = 0
 +				identity.MessageIndex = 0
@@ -667,10 +715,10 @@ index 00000000..881aa490
 +}
 diff --git a/workers/scaleset/fleet_events_test.go b/workers/scaleset/fleet_events_test.go
 new file mode 100644
-index 00000000..cd98937a
+index 00000000..8613c79e
 --- /dev/null
 +++ b/workers/scaleset/fleet_events_test.go
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,79 @@
 +package scaleset
 +
 +import (
@@ -682,6 +730,7 @@ index 00000000..cd98937a
 +	"github.com/stretchr/testify/require"
 +
 +	"github.com/cloudbase/garm/params"
++	"github.com/cloudbase/garm/util/github/scalesets"
 +)
 +
 +type refusingEventRecorder struct {
@@ -708,6 +757,46 @@ index 00000000..cd98937a
 +	// Any processing or acknowledgement beyond the failed append panics.
 +	require.Len(t, recorder.recorded, 3)
 +	require.Zero(t, listener.lastMessageID)
++}
++
++type gapEventRecorder struct {
++	scaleSetHelper
++	t        *testing.T
++	recorded bool
++}
++
++func (r *gapEventRecorder) RecordJobEvents(messageID int64, jobs []params.ScaleSetJobMessage) error {
++	require.EqualValues(r.t, 1, messageID)
++	require.Nil(r.t, jobs)
++	r.recorded = true
++	return nil
++}
++
++func (r *gapEventRecorder) GetScaleSet() params.ScaleSet {
++	return params.ScaleSet{ID: 26}
++}
++
++func (r *gapEventRecorder) GetScaleSetClient() (*scalesets.ScaleSetClient, error) {
++	return nil, nil
++}
++
++func (r *gapEventRecorder) SetLastMessageID(id int64) error {
++	require.True(r.t, r.recorded)
++	require.EqualValues(r.t, 1, id)
++	panic("acknowledgement reached after gap")
++}
++
++func TestListenerReachesAcknowledgementAfterRecordingDecodeGap(t *testing.T) {
++	recorder := &gapEventRecorder{t: t}
++	listener := &scaleSetListener{ctx: context.Background(), scaleSetHelper: recorder}
++	require.PanicsWithValue(t, "acknowledgement reached after gap", func() {
++		listener.handleSessionMessage(params.RunnerScaleSetMessage{
++			MessageID:   1,
++			MessageType: string(params.MessageTypeRunnerScaleSetJobMessages),
++			// A truncated prefix of the captured JSON array.
++			Body: "[",
++		})
++	})
 +}
 diff --git a/workers/scaleset/interfaces.go b/workers/scaleset/interfaces.go
 index b8acfceb..8e601263 100644
@@ -737,18 +826,19 @@ index d6f42396..194c41b3 100644
  	jobParams := job.ToScaleSetJob(w.scaleSet.ID, w.scaleSet.GitHubRunnerGroup)
  
 diff --git a/workers/scaleset/scaleset_listener.go b/workers/scaleset/scaleset_listener.go
-index f8b90011..a11bd2e7 100644
+index f8b90011..fb3a7185 100644
 --- a/workers/scaleset/scaleset_listener.go
 +++ b/workers/scaleset/scaleset_listener.go
-@@ -174,6 +174,11 @@ func (l *scaleSetListener) handleSessionMessage(msg params.RunnerScaleSetMessage
- 	body, err := msg.GetJobsFromBody()
+@@ -175,6 +175,12 @@ func (l *scaleSetListener) handleSessionMessage(msg params.RunnerScaleSetMessage
  	if err != nil {
  		slog.ErrorContext(l.ctx, "getting jobs from body", "error", err)
-+		return
-+	}
+ 	}
++	// A nil batch represents a decode gap. Record the gap before continuing
++	// the ordinary acknowledgement path so a bad body cannot pin the cursor.
 +	if err := l.scaleSetHelper.RecordJobEvents(msg.MessageID, body); err != nil {
 +		slog.ErrorContext(l.ctx, "persisting scale set job events", "error", err)
 +		return
- 	}
++	}
  
  	var completedJobs []params.ScaleSetJobMessage
+ 	var availableJobs []params.ScaleSetJobMessage
