@@ -387,7 +387,7 @@ index 00000000..86672fa5
 +	s.Require().Equal("runner_deleted", facts[2].Kind)
 +}
 diff --git a/database/sql/instances.go b/database/sql/instances.go
-index ec68b140..7c21dae8 100644
+index ec68b140..54f4b09f 100644
 --- a/database/sql/instances.go
 +++ b/database/sql/instances.go
 @@ -101,7 +101,7 @@ func (s *sqlDatabase) CreateInstance(ctx context.Context, poolID string, param p
@@ -419,7 +419,7 @@ index ec68b140..7c21dae8 100644
  	instance, err := s.getInstance(ctx, s.conn, instanceName, "Pool", "ScaleSet")
  	if err != nil {
  		if errors.Is(err, runnerErrors.ErrNotFound) {
-@@ -249,13 +244,25 @@ func (s *sqlDatabase) DeleteInstanceByName(ctx context.Context, instanceName str
+@@ -249,13 +244,33 @@ func (s *sqlDatabase) DeleteInstanceByName(ctx context.Context, instanceName str
  		}
  	}()
  
@@ -430,8 +430,10 @@ index ec68b140..7c21dae8 100644
 +}
 +
 +func (s *sqlDatabase) deleteInstanceAndRecord(ctx context.Context, instance Instance) error {
-+	return s.conn.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++	var deleteErr error
++	err := s.conn.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 +		deleted := tx.Unscoped().Delete(&instance)
++		deleteErr = deleted.Error
 +		if deleted.Error != nil {
 +			return fmt.Errorf("error deleting instance: %w", deleted.Error)
 +		}
@@ -439,18 +441,23 @@ index ec68b140..7c21dae8 100644
  			return nil
  		}
 -		return fmt.Errorf("error deleting instance: %w", q.Error)
--	}
--	return nil
 +		// Deletion can race with a status update after the row was read.
 +		// The committed deletion still identifies the same instance.
 +		instance.Status = ""
 +		instance.RunnerStatus = ""
 +		return appendRunnerEvent(tx, instance, "runner_deleted")
 +	})
++	// Preserve idempotent deletion after rolling back. Only the native
++	// DELETE can signal absence. An outbox error must reach the caller.
++	if errors.Is(deleteErr, gorm.ErrRecordNotFound) {
++		return nil
+ 	}
+-	return nil
++	return err
  }
  
  func (s *sqlDatabase) AddInstanceEvent(ctx context.Context, instanceName string, event params.EventType, eventLevel params.EventLevel, statusMessage string) error {
-@@ -431,6 +438,7 @@ func (s *sqlDatabase) updateInstance(ctx context.Context, instanceName string, p
+@@ -431,6 +446,7 @@ func (s *sqlDatabase) updateInstance(ctx context.Context, instanceName string, p
  			}
  		}
  
@@ -458,7 +465,7 @@ index ec68b140..7c21dae8 100644
  		// Apply updates
  		if err := s.applyInstanceUpdates(&instance, param); err != nil {
  			return err
-@@ -456,6 +464,9 @@ func (s *sqlDatabase) updateInstance(ctx context.Context, instanceName string, p
+@@ -456,6 +472,9 @@ func (s *sqlDatabase) updateInstance(ctx context.Context, instanceName string, p
  				return fmt.Errorf("error updating addresses: %w", err)
  			}
  		}
