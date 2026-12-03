@@ -1,0 +1,851 @@
+diff --git a/config/config.go b/config/config.go
+index a6e1010b..db6f1a5b 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -366,6 +366,7 @@ func (d *Database) SQLiteBlobDatabaseConfig() (Database, error) {
+ 		SQLite: SQLite{
+ 			DBFile:             blobDBFile,
+ 			BusyTimeoutSeconds: d.SQLite.BusyTimeoutSeconds,
++			blobDatabase:       true,
+ 		},
+ 	}
+ 	return db, nil
+@@ -405,6 +406,7 @@ func (d *Database) Validate() error {
+ type SQLite struct {
+ 	DBFile             string `toml:"db_file" json:"db-file"`
+ 	BusyTimeoutSeconds int    `toml:"busy_timeout_seconds" json:"busy-timeout-seconds"`
++	blobDatabase       bool
+ }
+ 
+ func (s *SQLite) Validate() error {
+@@ -437,6 +439,11 @@ func (s *SQLite) BlobDBFile() (string, error) {
+ 
+ func (s *SQLite) connectionStringForDBFile(dbFile string) string {
+ 	connectionString := fmt.Sprintf("%s?_journal_mode=WAL&_foreign_keys=ON&_txlock=immediate&_auto_vacuum=incremental", dbFile)
++	if !s.blobDatabase {
++		// The controller can acknowledge a broker message after its
++		// outbox commit. Sync that commit before returning, even in WAL mode.
++		connectionString += "&_synchronous=FULL"
++	}
+ 	if s.BusyTimeoutSeconds > 0 {
+ 		timeout := s.BusyTimeoutSeconds * 1000
+ 		connectionString = fmt.Sprintf("%s&_busy_timeout=%d", connectionString, timeout)
+diff --git a/config/config_test.go b/config/config_test.go
+index f08e36e8..746df32c 100644
+--- a/config/config_test.go
++++ b/config/config_test.go
+@@ -385,13 +385,13 @@ func TestGormParams(t *testing.T) {
+ 	dbType, uri, err := cfg.GormParams(ConnPurposeRuntime)
+ 	require.Nil(t, err)
+ 	require.Equal(t, SQLiteBackend, dbType)
+-	require.Equal(t, filepath.Join(dir, "garm.db?_journal_mode=WAL&_foreign_keys=ON&_txlock=immediate&_auto_vacuum=incremental"), uri)
++	require.Equal(t, filepath.Join(dir, "garm.db?_journal_mode=WAL&_foreign_keys=ON&_txlock=immediate&_auto_vacuum=incremental&_synchronous=FULL"), uri)
+ 
+ 	cfg.SQLite.BusyTimeoutSeconds = 5
+ 	dbType, uri, err = cfg.GormParams(ConnPurposeRuntime)
+ 	require.Nil(t, err)
+ 	require.Equal(t, SQLiteBackend, dbType)
+-	require.Equal(t, filepath.Join(dir, "garm.db?_journal_mode=WAL&_foreign_keys=ON&_txlock=immediate&_auto_vacuum=incremental&_busy_timeout=5000"), uri)
++	require.Equal(t, filepath.Join(dir, "garm.db?_journal_mode=WAL&_foreign_keys=ON&_txlock=immediate&_auto_vacuum=incremental&_synchronous=FULL&_busy_timeout=5000"), uri)
+ 
+ 	cfg.DbBackend = PostgreSQLBackend
+ 	cfg.SQLite = SQLite{}
+diff --git a/database/common/mocks/Store.go b/database/common/mocks/Store.go
+index b2fbe5ee..e1a4cf9e 100644
+--- a/database/common/mocks/Store.go
++++ b/database/common/mocks/Store.go
+@@ -129,6 +129,55 @@ func (_c *Store_AddInstanceEvent_Call) RunAndReturn(run func(context.Context, st
+ 	return _c
+ }
+ 
++// AppendScaleSetJobEvents provides a mock function with given fields: ctx, set, messageID, jobs
++func (_m *Store) AppendScaleSetJobEvents(ctx context.Context, set params.ScaleSet, messageID int64, jobs []params.ScaleSetJobMessage) error {
++	ret := _m.Called(ctx, set, messageID, jobs)
++
++	if len(ret) == 0 {
++		panic("no return value specified for AppendScaleSetJobEvents")
++	}
++
++	var r0 error
++	if rf, ok := ret.Get(0).(func(context.Context, params.ScaleSet, int64, []params.ScaleSetJobMessage) error); ok {
++		r0 = rf(ctx, set, messageID, jobs)
++	} else {
++		r0 = ret.Error(0)
++	}
++
++	return r0
++}
++
++// Store_AppendScaleSetJobEvents_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'AppendScaleSetJobEvents'
++type Store_AppendScaleSetJobEvents_Call struct {
++	*mock.Call
++}
++
++// AppendScaleSetJobEvents is a helper method to define mock.On call
++//   - ctx context.Context
++//   - set params.ScaleSet
++//   - messageID int64
++//   - jobs []params.ScaleSetJobMessage
++func (_e *Store_Expecter) AppendScaleSetJobEvents(ctx interface{}, set interface{}, messageID interface{}, jobs interface{}) *Store_AppendScaleSetJobEvents_Call {
++	return &Store_AppendScaleSetJobEvents_Call{Call: _e.mock.On("AppendScaleSetJobEvents", ctx, set, messageID, jobs)}
++}
++
++func (_c *Store_AppendScaleSetJobEvents_Call) Run(run func(ctx context.Context, set params.ScaleSet, messageID int64, jobs []params.ScaleSetJobMessage)) *Store_AppendScaleSetJobEvents_Call {
++	_c.Call.Run(func(args mock.Arguments) {
++		run(args[0].(context.Context), args[1].(params.ScaleSet), args[2].(int64), args[3].([]params.ScaleSetJobMessage))
++	})
++	return _c
++}
++
++func (_c *Store_AppendScaleSetJobEvents_Call) Return(_a0 error) *Store_AppendScaleSetJobEvents_Call {
++	_c.Call.Return(_a0)
++	return _c
++}
++
++func (_c *Store_AppendScaleSetJobEvents_Call) RunAndReturn(run func(context.Context, params.ScaleSet, int64, []params.ScaleSetJobMessage) error) *Store_AppendScaleSetJobEvents_Call {
++	_c.Call.Return(run)
++	return _c
++}
++
+ // BreakLockJobIsQueued provides a mock function with given fields: ctx, jobID
+ func (_m *Store) BreakLockJobIsQueued(ctx context.Context, jobID int64) error {
+ 	ret := _m.Called(ctx, jobID)
+diff --git a/database/common/store.go b/database/common/store.go
+index 88993a5a..fa98da5d 100644
+--- a/database/common/store.go
++++ b/database/common/store.go
+@@ -145,6 +145,7 @@ type JobsStore interface {
+ // to scale sets. GARM records these as it sees them on each scale set's
+ // message queue. Nothing acts on them.
+ type ScaleSetJobsStore interface {
++	AppendScaleSetJobEvents(ctx context.Context, set params.ScaleSet, messageID int64, jobs []params.ScaleSetJobMessage) error
+ 	CreateOrUpdateScaleSetJob(ctx context.Context, job params.ScaleSetJob) (params.ScaleSetJob, error)
+ 	ListScaleSetJobs(ctx context.Context, scaleSetID uint) ([]params.ScaleSetJob, error)
+ 	ListAllScaleSetJobs(ctx context.Context) ([]params.ScaleSetJob, error)
+diff --git a/database/sql/fleet_events.go b/database/sql/fleet_events.go
+new file mode 100644
+index 00000000..da383ec3
+--- /dev/null
++++ b/database/sql/fleet_events.go
+@@ -0,0 +1,101 @@
++package sql
++
++import (
++	"context"
++	"time"
++
++	"gorm.io/gorm"
++
++	"github.com/cloudbase/garm/internal/fleetevents"
++	"github.com/cloudbase/garm/params"
++)
++
++func observedTime(value time.Time) *time.Time {
++	if value.IsZero() {
++		return nil
++	}
++	utc := value.UTC()
++	return &utc
++}
++
++// AppendScaleSetJobEvents persists the observed batch before the listener
++// processes or acknowledges it. These rows have no dependency on the live
++// scale set job row or its retention window.
++func (s *sqlDatabase) AppendScaleSetJobEvents(ctx context.Context, set params.ScaleSet, messageID int64, jobs []params.ScaleSetJobMessage) error {
++	events := make([]fleetevents.Event, 0, len(jobs))
++	if jobs == nil {
++		// Record the source address and the kind of loss, never the malformed
++		// body or an error string that may contain its bytes.
++		events = append(events, fleetevents.Event{
++			Kind:      "job_message_gap",
++			SetID:     set.ID,
++			SetName:   set.Name,
++			Provider:  set.ProviderName,
++			MessageID: messageID,
++		})
++	}
++	for index, job := range jobs {
++		var kind string
++		switch job.MessageType {
++		case params.MessageTypeJobAvailable:
++			kind = "job_available"
++		case params.MessageTypeJobAssigned:
++			kind = "job_assigned"
++		case params.MessageTypeJobStarted:
++			kind = "job_started"
++		case params.MessageTypeJobCompleted:
++			kind = "job_completed"
++		default:
++			continue
++		}
++		event := fleetevents.Event{
++			Kind:          kind,
++			SetID:         set.ID,
++			SetName:       set.Name,
++			Provider:      set.ProviderName,
++			JobID:         job.JobID,
++			MessageID:     messageID,
++			MessageIndex:  index,
++			RunID:         job.WorkflowRunID,
++			RequestID:     job.RunnerRequestID,
++			Labels:        job.RequestLabels,
++			RunnerID:      job.RunnerID,
++			RunnerName:    job.RunnerName,
++			QueuedAt:      observedTime(job.QueueTime),
++			AssignedAt:    observedTime(job.ScaleSetAssignTime),
++			RunnerStartAt: observedTime(job.RunnerAssignTime),
++			FinishedAt:    observedTime(job.FinishTime),
++			Result:        job.Result,
++		}
++		if job.OwnerName != "" && job.RepositoryName != "" {
++			event.Repository = job.OwnerName + "/" + job.RepositoryName
++		}
++		events = append(events, event)
++	}
++	if len(events) == 0 {
++		return nil
++	}
++	return s.conn.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		return fleetevents.Append(tx, events...)
++	})
++}
++
++func appendRunnerEvent(tx *gorm.DB, instance Instance, kind string) error {
++	event := fleetevents.Event{
++		Kind:         kind,
++		InstanceID:   instance.ID.String(),
++		RunnerName:   instance.Name,
++		Status:       string(instance.Status),
++		RunnerStatus: string(instance.RunnerStatus),
++	}
++	switch {
++	case instance.ScaleSetFkID != nil:
++		event.SetID = *instance.ScaleSetFkID
++		event.SetName = instance.ScaleSet.Name
++		event.Provider = instance.ScaleSet.ProviderName
++	case instance.PoolID != nil:
++		event.PoolID = instance.PoolID.String()
++		event.Provider = instance.Pool.ProviderName
++	}
++	return fleetevents.Append(tx, event)
++}
+diff --git a/database/sql/fleet_events_test.go b/database/sql/fleet_events_test.go
+new file mode 100644
+index 00000000..86672fa5
+--- /dev/null
++++ b/database/sql/fleet_events_test.go
+@@ -0,0 +1,151 @@
++package sql
++
++import (
++	"context"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++	"gorm.io/driver/sqlite"
++	"gorm.io/gorm"
++
++	"github.com/cloudbase/garm/config"
++	"github.com/cloudbase/garm/internal/fleetevents"
++	"github.com/cloudbase/garm/params"
++)
++
++func TestFleetEventReplayAfterInterruptedBatch(t *testing.T) {
++	// This is an allowlisted projection of a job seen at all three stages
++	// in the 2026-12-02/03 GARM journal and retained job census.
++	raw, err := os.ReadFile("testdata/fleet-events-capture.json")
++	require.NoError(t, err)
++	var captured []params.ScaleSetJobMessage
++	require.NoError(t, json.Unmarshal(raw, &captured))
++	require.Len(t, captured, 3)
++
++	path := filepath.Join(t.TempDir(), "garm.db")
++	configured := config.SQLite{DBFile: path}
++	dsn, err := configured.ConnectionString()
++	require.NoError(t, err)
++	open := func() *gorm.DB {
++		conn, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
++		require.NoError(t, err)
++		var mode string
++		require.NoError(t, conn.Raw("PRAGMA journal_mode").Scan(&mode).Error)
++		require.Equal(t, "wal", mode)
++		var synchronous int
++		require.NoError(t, conn.Raw("PRAGMA synchronous").Scan(&synchronous).Error)
++		require.Equal(t, 2, synchronous)
++		return conn
++	}
++	closeDB := func(conn *gorm.DB) {
++		db, err := conn.DB()
++		require.NoError(t, err)
++		require.NoError(t, db.Close())
++	}
++	ctx := context.Background()
++	set := params.ScaleSet{ID: 26}
++	assignedWithLabels := captured[0]
++	// Begin with the journal projection, which omitted request labels.
++	captured[0].RequestLabels = nil
++	first := open()
++	require.NoError(t, fleetevents.InitSchema(first))
++	store := &sqlDatabase{conn: first}
++	require.NoError(t, store.AppendScaleSetJobEvents(ctx, set, 0, captured[:1]))
++
++	interrupted := first.Begin()
++	require.NoError(t, interrupted.Error)
++	store.conn = interrupted
++	require.NoError(t, store.AppendScaleSetJobEvents(ctx, set, 0, captured[1:]))
++	require.NoError(t, interrupted.Rollback().Error)
++	closeDB(first)
++
++	second := open()
++	defer closeDB(second)
++	store.conn = second
++	var last int64
++	require.NoError(t, second.Table("fleet_event_cursor").Select("sequence").Where("id = ?", 1).Scan(&last).Error)
++	require.EqualValues(t, 1, last)
++	require.NoError(t, store.AppendScaleSetJobEvents(ctx, set, 0, captured))
++
++	type row struct {
++		Sequence int64
++		Payload  string
++	}
++	read := func(after int64) []row {
++		var rows []row
++		require.NoError(t, second.Table("fleet_events").Where("sequence > ?", after).Order("sequence").Find(&rows).Error)
++		return rows
++	}
++	want := read(0)
++	require.Len(t, want, 3)
++	var kinds []string
++	for index, row := range want {
++		require.EqualValues(t, index+1, row.Sequence)
++		var fact fleetevents.Event
++		require.NoError(t, json.Unmarshal([]byte(row.Payload), &fact))
++		require.Equal(t, captured[index].JobID, fact.JobID)
++		require.Equal(t, set.ID, fact.SetID)
++		require.Nil(t, fact.QueuedAt)
++		kinds = append(kinds, fact.Kind)
++	}
++	require.Equal(t, []string{"job_assigned", "job_started", "job_completed"}, kinds)
++	require.Equal(t, want[1:], read(1))
++
++	// A replay from a new delivery after the outbox commit does not change
++	// the bytes of already published rows or advance the sequence.
++	require.NoError(t, store.AppendScaleSetJobEvents(ctx, set, 1, captured))
++	require.Equal(t, want, read(0))
++	require.Empty(t, read(3))
++
++	require.NotEmpty(t, assignedWithLabels.RequestLabels)
++	require.NoError(t, store.AppendScaleSetJobEvents(ctx, set, 2, []params.ScaleSetJobMessage{assignedWithLabels}))
++	enriched := read(3)
++	require.Len(t, enriched, 1)
++	var fact fleetevents.Event
++	require.NoError(t, json.Unmarshal([]byte(enriched[0].Payload), &fact))
++	require.Equal(t, assignedWithLabels.RequestLabels, fact.Labels)
++	require.NoError(t, store.AppendScaleSetJobEvents(ctx, set, 3, []params.ScaleSetJobMessage{assignedWithLabels}))
++	require.Equal(t, enriched, read(3))
++
++	require.NoError(t, store.AppendScaleSetJobEvents(ctx, set, 4, nil))
++	gaps := read(4)
++	require.Len(t, gaps, 1)
++	var gap fleetevents.Event
++	require.NoError(t, json.Unmarshal([]byte(gaps[0].Payload), &gap))
++	require.Equal(t, "job_message_gap", gap.Kind)
++	require.EqualValues(t, 4, gap.MessageID)
++	require.Empty(t, gap.JobID)
++	require.NoError(t, store.AppendScaleSetJobEvents(ctx, set, 4, nil))
++	require.Equal(t, gaps, read(4))
++}
++
++func (s *InstancesTestSuite) TestFleetEventRunnerLifecycle() {
++	instance := s.Fixtures.Instances[0]
++	updated, err := s.Store.UpdateInstance(s.adminCtx, instance.Name, s.Fixtures.UpdateInstanceParams)
++	s.Require().NoError(err)
++	_, err = s.Store.UpdateInstance(s.adminCtx, instance.Name, params.UpdateInstanceParams{})
++	s.Require().NoError(err)
++	s.Require().NoError(s.Store.DeleteInstanceByName(s.adminCtx, instance.Name))
++	s.Require().NoError(s.Store.DeleteInstanceByName(s.adminCtx, instance.Name))
++
++	var payloads []string
++	conn := s.Store.(*sqlDatabase).conn
++	s.Require().NoError(conn.Table("fleet_events").Order("sequence").Pluck("payload", &payloads).Error)
++	var facts []fleetevents.Event
++	for _, payload := range payloads {
++		var event fleetevents.Event
++		s.Require().NoError(json.Unmarshal([]byte(payload), &event))
++		if event.InstanceID == instance.ID {
++			s.Require().NotContains(payload, "secret-")
++			facts = append(facts, event)
++		}
++	}
++	s.Require().Len(facts, 3)
++	s.Require().Equal("runner_created", facts[0].Kind)
++	s.Require().Equal("runner_updated", facts[1].Kind)
++	s.Require().Equal(string(updated.RunnerStatus), facts[1].RunnerStatus)
++	s.Require().Equal("runner_deleted", facts[2].Kind)
++}
+diff --git a/database/sql/instances.go b/database/sql/instances.go
+index ec68b140..54f4b09f 100644
+--- a/database/sql/instances.go
++++ b/database/sql/instances.go
+@@ -101,7 +101,7 @@ func (s *sqlDatabase) CreateInstance(ctx context.Context, poolID string, param p
+ 		if q.Error != nil {
+ 			return fmt.Errorf("error creating instance: %w", q.Error)
+ 		}
+-		return nil
++		return appendRunnerEvent(tx, newInstance, "runner_created")
+ 	})
+ 	if err != nil {
+ 		return params.Instance{}, fmt.Errorf("error creating instance: %w", err)
+@@ -207,16 +207,11 @@ func (s *sqlDatabase) DeleteInstance(ctx context.Context, poolID string, instanc
+ 		}
+ 	}()
+ 
+-	if q := s.conn.WithContext(ctx).Unscoped().Delete(&instance); q.Error != nil {
+-		if errors.Is(q.Error, gorm.ErrRecordNotFound) {
+-			return nil
+-		}
+-		return fmt.Errorf("error deleting instance: %w", q.Error)
+-	}
+-	return nil
++	err = s.deleteInstanceAndRecord(ctx, instance)
++	return err
+ }
+ 
+-func (s *sqlDatabase) DeleteInstanceByName(ctx context.Context, instanceName string) error {
++func (s *sqlDatabase) DeleteInstanceByName(ctx context.Context, instanceName string) (err error) {
+ 	instance, err := s.getInstance(ctx, s.conn, instanceName, "Pool", "ScaleSet")
+ 	if err != nil {
+ 		if errors.Is(err, runnerErrors.ErrNotFound) {
+@@ -249,13 +244,33 @@ func (s *sqlDatabase) DeleteInstanceByName(ctx context.Context, instanceName str
+ 		}
+ 	}()
+ 
+-	if q := s.conn.WithContext(ctx).Unscoped().Delete(&instance); q.Error != nil {
+-		if errors.Is(q.Error, gorm.ErrRecordNotFound) {
++	err = s.deleteInstanceAndRecord(ctx, instance)
++	return err
++}
++
++func (s *sqlDatabase) deleteInstanceAndRecord(ctx context.Context, instance Instance) error {
++	var deleteErr error
++	err := s.conn.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		deleted := tx.Unscoped().Delete(&instance)
++		deleteErr = deleted.Error
++		if deleted.Error != nil {
++			return fmt.Errorf("error deleting instance: %w", deleted.Error)
++		}
++		if deleted.RowsAffected == 0 {
+ 			return nil
+ 		}
+-		return fmt.Errorf("error deleting instance: %w", q.Error)
++		// Deletion can race with a status update after the row was read.
++		// The committed deletion still identifies the same instance.
++		instance.Status = ""
++		instance.RunnerStatus = ""
++		return appendRunnerEvent(tx, instance, "runner_deleted")
++	})
++	// Preserve idempotent deletion after rolling back. Only the native
++	// DELETE can signal absence. An outbox error must reach the caller.
++	if errors.Is(deleteErr, gorm.ErrRecordNotFound) {
++		return nil
+ 	}
+-	return nil
++	return err
+ }
+ 
+ func (s *sqlDatabase) AddInstanceEvent(ctx context.Context, instanceName string, event params.EventType, eventLevel params.EventLevel, statusMessage string) error {
+@@ -431,6 +446,7 @@ func (s *sqlDatabase) updateInstance(ctx context.Context, instanceName string, p
+ 			}
+ 		}
+ 
++		previousStatus, previousRunnerStatus := instance.Status, instance.RunnerStatus
+ 		// Apply updates
+ 		if err := s.applyInstanceUpdates(&instance, param); err != nil {
+ 			return err
+@@ -456,6 +472,9 @@ func (s *sqlDatabase) updateInstance(ctx context.Context, instanceName string, p
+ 				return fmt.Errorf("error updating addresses: %w", err)
+ 			}
+ 		}
++		if rowsAffected != 0 && (instance.Status != previousStatus || instance.RunnerStatus != previousRunnerStatus) {
++			return appendRunnerEvent(tx, instance, "runner_updated")
++		}
+ 		return nil
+ 	})
+ 	if err != nil {
+diff --git a/database/sql/migrations/0012_fleet_events.go b/database/sql/migrations/0012_fleet_events.go
+new file mode 100644
+index 00000000..c300fe04
+--- /dev/null
++++ b/database/sql/migrations/0012_fleet_events.go
+@@ -0,0 +1,14 @@
++package migrations
++
++import (
++	"github.com/go-gormigrate/gormigrate/v2"
++
++	"github.com/cloudbase/garm/internal/fleetevents"
++)
++
++func init() {
++	Register(&gormigrate.Migration{
++		ID:      "0012_fleet_events",
++		Migrate: fleetevents.InitSchema,
++	})
++}
+diff --git a/database/sql/scaleset_instances.go b/database/sql/scaleset_instances.go
+index fa3df422..740fd653 100644
+--- a/database/sql/scaleset_instances.go
++++ b/database/sql/scaleset_instances.go
+@@ -63,9 +63,14 @@ func (s *sqlDatabase) CreateScaleSetInstance(ctx context.Context, scaleSetID uin
+ 		JitConfiguration:  secret,
+ 		AgentID:           param.AgentID,
+ 	}
+-	q := s.conn.WithContext(ctx).Omit("ScaleSet").Create(&newInstance)
+-	if q.Error != nil {
+-		return params.Instance{}, fmt.Errorf("error creating instance: %w", q.Error)
++	err = s.conn.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		if err := tx.Omit("ScaleSet").Create(&newInstance).Error; err != nil {
++			return err
++		}
++		return appendRunnerEvent(tx, newInstance, "runner_created")
++	})
++	if err != nil {
++		return params.Instance{}, fmt.Errorf("error creating instance: %w", err)
+ 	}
+ 
+ 	return s.sqlToParamsInstance(newInstance)
+diff --git a/database/sql/sql.go b/database/sql/sql.go
+index 9851ee5a..63d591e1 100644
+--- a/database/sql/sql.go
++++ b/database/sql/sql.go
+@@ -40,6 +40,7 @@ import (
+ 	"github.com/cloudbase/garm/database/common"
+ 	"github.com/cloudbase/garm/database/sql/migrations"
+ 	"github.com/cloudbase/garm/database/watcher"
++	"github.com/cloudbase/garm/internal/fleetevents"
+ 	"github.com/cloudbase/garm/internal/templates"
+ 	"github.com/cloudbase/garm/params"
+ 	"github.com/cloudbase/garm/util/appdefaults"
+@@ -455,7 +456,7 @@ func initSchema(tx *gorm.DB) error {
+ 	); err != nil {
+ 		return fmt.Errorf("error running auto migrate: %w", err)
+ 	}
+-	return nil
++	return fleetevents.InitSchema(tx)
+ }
+ 
+ // migrateDB brings the schema up to date using schemaConn, then seeds default
+diff --git a/database/sql/testdata/fleet-events-capture.json b/database/sql/testdata/fleet-events-capture.json
+new file mode 100644
+index 00000000..b67574a5
+--- /dev/null
++++ b/database/sql/testdata/fleet-events-capture.json
+@@ -0,0 +1,26 @@
++[
++  {
++    "jobId": "748d8b01-63e5-5ca3-abe6-4c89954cdde6",
++    "messageType": "JobAssigned",
++    "requestLabels": [
++      "self-hosted",
++      "bosn",
++      "rust"
++    ],
++    "scaleSetAssignTime": "2026-12-02T17:36:41.043Z"
++  },
++  {
++    "jobId": "748d8b01-63e5-5ca3-abe6-4c89954cdde6",
++    "messageType": "JobStarted",
++    "runnerAssignTime": "2026-12-02T17:37:27.318Z",
++    "scaleSetAssignTime": "2026-12-02T17:36:41.043Z"
++  },
++  {
++    "finishTime": "2026-12-02T17:51:14.976Z",
++    "jobId": "748d8b01-63e5-5ca3-abe6-4c89954cdde6",
++    "messageType": "JobCompleted",
++    "result": "succeeded",
++    "runnerAssignTime": "2026-12-02T17:37:27.318Z",
++    "scaleSetAssignTime": "2026-12-02T17:36:41.043Z"
++  }
++]
+diff --git a/internal/fleetevents/events.go b/internal/fleetevents/events.go
+new file mode 100644
+index 00000000..2532c7e6
+--- /dev/null
++++ b/internal/fleetevents/events.go
+@@ -0,0 +1,144 @@
++// Package fleetevents stores typed controller observations apart from GARM's
++// expiring job and runner tables.
++package fleetevents
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"math"
++	"time"
++
++	"github.com/google/uuid"
++	"gorm.io/gorm"
++	"gorm.io/gorm/clause"
++)
++
++// Event is the v1 payload. The outbox admits only projected fields. In
++// particular, the provider key identifies a route without retaining its
++// configuration, and runner records have no metadata or bootstrap payload.
++type Event struct {
++	Version       int        `json:"version"`
++	Kind          string     `json:"kind"`
++	RecordedAt    *time.Time `json:"recorded_at,omitempty"`
++	SetID         uint       `json:"set_id,omitempty"`
++	SetName       string     `json:"set_name,omitempty"`
++	PoolID        string     `json:"pool_id,omitempty"`
++	Provider      string     `json:"provider,omitempty"`
++	JobID         string     `json:"job_id,omitempty"`
++	MessageID     int64      `json:"message_id,omitempty"`
++	MessageIndex  int        `json:"message_index,omitempty"`
++	RunID         int64      `json:"run_id,omitempty"`
++	RequestID     int64      `json:"request_id,omitempty"`
++	Repository    string     `json:"repository,omitempty"`
++	Labels        []string   `json:"labels,omitempty"`
++	RunnerID      int64      `json:"runner_id,omitempty"`
++	InstanceID    string     `json:"instance_id,omitempty"`
++	RunnerName    string     `json:"runner_name,omitempty"`
++	RunnerStatus  string     `json:"runner_status,omitempty"`
++	Status        string     `json:"status,omitempty"`
++	QueuedAt      *time.Time `json:"queued_at,omitempty"`
++	AssignedAt    *time.Time `json:"assigned_at,omitempty"`
++	RunnerStartAt *time.Time `json:"runner_start_at,omitempty"`
++	FinishedAt    *time.Time `json:"finished_at,omitempty"`
++	Result        string     `json:"result,omitempty"`
++}
++
++type cursor struct {
++	ID       int    `gorm:"primaryKey;autoIncrement:false"`
++	StreamID string `gorm:"not null"`
++	Sequence int64  `gorm:"not null"`
++}
++
++func (cursor) TableName() string { return "fleet_event_cursor" }
++
++type record struct {
++	Sequence int64   `gorm:"primaryKey;autoIncrement:false"`
++	EventKey *string `gorm:"uniqueIndex"`
++	Payload  string  `gorm:"not null"`
++}
++
++func (record) TableName() string { return "fleet_events" }
++
++// InitSchema is used by both the numbered migration and fresh installations.
++func InitSchema(db *gorm.DB) error {
++	if err := db.AutoMigrate(&cursor{}, &record{}); err != nil {
++		return fmt.Errorf("creating fleet outbox tables: %w", err)
++	}
++	return db.Clauses(clause.OnConflict{DoNothing: true}).Create(&cursor{
++		ID: 1, StreamID: uuid.NewString(),
++	}).Error
++}
++
++// Append joins the caller's transaction. Serialize cursor allocation behind
++// an UPDATE, which reserves the SQLite writer and locks the singleton row in
++// PostgreSQL. Rollbacks and redelivered jobs consume no sequence numbers.
++func Append(tx *gorm.DB, events ...Event) error {
++	if len(events) == 0 {
++		return nil
++	}
++
++	q := tx.Model(&cursor{}).Where("id = ?", 1)
++	lock := q.Session(&gorm.Session{}).UpdateColumn("sequence", gorm.Expr("sequence"))
++	if lock.Error != nil {
++		return fmt.Errorf("locking fleet event cursor: %w", lock.Error)
++	}
++	if lock.RowsAffected != 1 {
++		return errors.New("fleet event cursor missing")
++	}
++	var current cursor
++	if err := q.Session(&gorm.Session{}).Take(&current).Error; err != nil {
++		return fmt.Errorf("reading fleet event cursor: %w", err)
++	}
++	sequence := current.Sequence
++	for _, event := range events {
++		event.Version = 1
++		event.RecordedAt = nil
++		var key *string
++		if event.JobID != "" || event.MessageID != 0 {
++			// A job delivery can appear again before or after a session is
++			// recreated. Key only the native observation, excluding receipt
++			// time. A different runner, phase or native timestamp stays distinct.
++			identity := event
++			identity.SetName = ""
++			identity.Provider = ""
++			if event.JobID != "" {
++				identity.MessageID = 0
++				identity.MessageIndex = 0
++			}
++			native, err := json.Marshal(identity)
++			if err != nil {
++				return fmt.Errorf("encoding job event identity: %w", err)
++			}
++			sum := sha256.Sum256(native)
++			value := hex.EncodeToString(sum[:])
++			var count int64
++			if err := tx.Model(&record{}).Where("event_key = ?", value).Count(&count).Error; err != nil {
++				return fmt.Errorf("checking job event identity: %w", err)
++			}
++			if count != 0 {
++				continue
++			}
++			key = &value
++		}
++		if sequence == math.MaxInt64 {
++			return errors.New("fleet event sequence exhausted")
++		}
++		now := time.Now().UTC()
++		event.RecordedAt = &now
++		payload, err := json.Marshal(event)
++		if err != nil {
++			return fmt.Errorf("encoding fleet event: %w", err)
++		}
++		sequence++
++		if err := tx.Create(&record{Sequence: sequence, EventKey: key, Payload: string(payload)}).Error; err != nil {
++			return fmt.Errorf("appending fleet event: %w", err)
++		}
++	}
++	if sequence == current.Sequence {
++		return nil
++	}
++	return q.Session(&gorm.Session{}).UpdateColumn("sequence", sequence).Error
++}
+diff --git a/workers/scaleset/fleet_events_test.go b/workers/scaleset/fleet_events_test.go
+new file mode 100644
+index 00000000..8613c79e
+--- /dev/null
++++ b/workers/scaleset/fleet_events_test.go
+@@ -0,0 +1,79 @@
++package scaleset
++
++import (
++	"context"
++	"errors"
++	"os"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/cloudbase/garm/params"
++	"github.com/cloudbase/garm/util/github/scalesets"
++)
++
++type refusingEventRecorder struct {
++	scaleSetHelper
++	recorded []params.ScaleSetJobMessage
++}
++
++func (r *refusingEventRecorder) RecordJobEvents(_ int64, jobs []params.ScaleSetJobMessage) error {
++	r.recorded = jobs
++	return errors.New("outbox refused")
++}
++
++func TestListenerLeavesFailedEventBatchUnacknowledged(t *testing.T) {
++	body, err := os.ReadFile("../../database/sql/testdata/fleet-events-capture.json")
++	require.NoError(t, err)
++	recorder := &refusingEventRecorder{}
++	listener := &scaleSetListener{ctx: context.Background(), scaleSetHelper: recorder}
++	listener.handleSessionMessage(params.RunnerScaleSetMessage{
++		MessageID:   1,
++		MessageType: string(params.MessageTypeRunnerScaleSetJobMessages),
++		Body:        string(body),
++	})
++	// The embedded helper and message session are deliberately unset.
++	// Any processing or acknowledgement beyond the failed append panics.
++	require.Len(t, recorder.recorded, 3)
++	require.Zero(t, listener.lastMessageID)
++}
++
++type gapEventRecorder struct {
++	scaleSetHelper
++	t        *testing.T
++	recorded bool
++}
++
++func (r *gapEventRecorder) RecordJobEvents(messageID int64, jobs []params.ScaleSetJobMessage) error {
++	require.EqualValues(r.t, 1, messageID)
++	require.Nil(r.t, jobs)
++	r.recorded = true
++	return nil
++}
++
++func (r *gapEventRecorder) GetScaleSet() params.ScaleSet {
++	return params.ScaleSet{ID: 26}
++}
++
++func (r *gapEventRecorder) GetScaleSetClient() (*scalesets.ScaleSetClient, error) {
++	return nil, nil
++}
++
++func (r *gapEventRecorder) SetLastMessageID(id int64) error {
++	require.True(r.t, r.recorded)
++	require.EqualValues(r.t, 1, id)
++	panic("acknowledgement reached after gap")
++}
++
++func TestListenerReachesAcknowledgementAfterRecordingDecodeGap(t *testing.T) {
++	recorder := &gapEventRecorder{t: t}
++	listener := &scaleSetListener{ctx: context.Background(), scaleSetHelper: recorder}
++	require.PanicsWithValue(t, "acknowledgement reached after gap", func() {
++		listener.handleSessionMessage(params.RunnerScaleSetMessage{
++			MessageID:   1,
++			MessageType: string(params.MessageTypeRunnerScaleSetJobMessages),
++			// A truncated prefix of the captured JSON array.
++			Body: "[",
++		})
++	})
++}
+diff --git a/workers/scaleset/interfaces.go b/workers/scaleset/interfaces.go
+index b8acfceb..8e601263 100644
+--- a/workers/scaleset/interfaces.go
++++ b/workers/scaleset/interfaces.go
+@@ -24,6 +24,7 @@ type scaleSetHelper interface {
+ 	SetLastMessageID(id int64) error
+ 	SetDesiredRunnerCount(count int) error
+ 	Owner() string
++	RecordJobEvents(messageID int64, jobs []params.ScaleSetJobMessage) error
+ 	HandleJobsCompleted(jobs []params.ScaleSetJobMessage) error
+ 	HandleJobsStarted(jobs []params.ScaleSetJobMessage) error
+ 	HandleJobsAvailable(jobs []params.ScaleSetJobMessage) error
+diff --git a/workers/scaleset/scaleset_helper.go b/workers/scaleset/scaleset_helper.go
+index d6f42396..194c41b3 100644
+--- a/workers/scaleset/scaleset_helper.go
++++ b/workers/scaleset/scaleset_helper.go
+@@ -62,6 +62,10 @@ func (w *Worker) SetLastMessageID(id int64) error {
+ 	return nil
+ }
+ 
++func (w *Worker) RecordJobEvents(messageID int64, jobs []params.ScaleSetJobMessage) error {
++	return w.store.AppendScaleSetJobEvents(w.ctx, w.scaleSet, messageID, jobs)
++}
++
+ func (w *Worker) recordOrUpdateJob(job params.ScaleSetJobMessage) error {
+ 	jobParams := job.ToScaleSetJob(w.scaleSet.ID, w.scaleSet.GitHubRunnerGroup)
+ 
+diff --git a/workers/scaleset/scaleset_listener.go b/workers/scaleset/scaleset_listener.go
+index f8b90011..fb3a7185 100644
+--- a/workers/scaleset/scaleset_listener.go
++++ b/workers/scaleset/scaleset_listener.go
+@@ -175,6 +175,12 @@ func (l *scaleSetListener) handleSessionMessage(msg params.RunnerScaleSetMessage
+ 	if err != nil {
+ 		slog.ErrorContext(l.ctx, "getting jobs from body", "error", err)
+ 	}
++	// A nil batch represents a decode gap. Record the gap before continuing
++	// the ordinary acknowledgement path so a bad body cannot pin the cursor.
++	if err := l.scaleSetHelper.RecordJobEvents(msg.MessageID, body); err != nil {
++		slog.ErrorContext(l.ctx, "persisting scale set job events", "error", err)
++		return
++	}
+ 
+ 	var completedJobs []params.ScaleSetJobMessage
+ 	var availableJobs []params.ScaleSetJobMessage
