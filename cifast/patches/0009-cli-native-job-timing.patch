@@ -1,0 +1,82 @@
+diff --git a/cmd/garm-cli/cmd/jobs.go b/cmd/garm-cli/cmd/jobs.go
+index d8784943..27e7067e 100644
+--- a/cmd/garm-cli/cmd/jobs.go
++++ b/cmd/garm-cli/cmd/jobs.go
+@@ -379,14 +379,32 @@ func scaleSetJobAsJob(job params.ScaleSetJob) params.Job {
+ 	}
+ }
+ 
++type nativeJobTiming struct {
++	QueueTime          time.Time `json:"queue_time"`
++	ScaleSetAssignTime time.Time `json:"scaleset_assign_time"`
++}
++
++type jobJSON struct {
++	params.Job
++	NativeTiming *nativeJobTiming `json:"native_timing,omitempty"`
++}
++
+ // mergedJSONJobs builds the array this command printed before scale set
+ // jobs moved out, so anything parsing it keeps working. An empty listing
+ // stays [] rather than becoming null.
+-func mergedJSONJobs(workflowJobs []params.Job, scaleSetJobs []params.ScaleSetJob) []params.Job {
+-	jobs := make([]params.Job, 0, len(workflowJobs)+len(scaleSetJobs))
+-	jobs = append(jobs, workflowJobs...)
++func mergedJSONJobs(workflowJobs []params.Job, scaleSetJobs []params.ScaleSetJob) []jobJSON {
++	jobs := make([]jobJSON, 0, len(workflowJobs)+len(scaleSetJobs))
++	for _, job := range workflowJobs {
++		jobs = append(jobs, jobJSON{Job: job})
++	}
+ 	for _, job := range scaleSetJobs {
+-		jobs = append(jobs, scaleSetJobAsJob(job))
++		jobs = append(jobs, jobJSON{
++			Job: scaleSetJobAsJob(job),
++			NativeTiming: &nativeJobTiming{
++				QueueTime:          job.QueueTime,
++				ScaleSetAssignTime: job.ScaleSetAssignTime,
++			},
++		})
+ 	}
+ 	sort.SliceStable(jobs, func(i, j int) bool {
+ 		if !jobs[i].CreatedAt.Equal(jobs[j].CreatedAt) {
+diff --git a/cmd/garm-cli/cmd/jobs_test.go b/cmd/garm-cli/cmd/jobs_test.go
+index 79e91a21..5f8fa284 100644
+--- a/cmd/garm-cli/cmd/jobs_test.go
++++ b/cmd/garm-cli/cmd/jobs_test.go
+@@ -14,7 +14,9 @@
+ package cmd
+ 
+ import (
++	"encoding/json"
+ 	"math"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -173,3 +175,26 @@ func TestMergedJSONJobsEmptyIsNotNull(t *testing.T) {
+ 	require.NotNil(t, jobs, "an empty listing must serialize as [] rather than null")
+ 	require.Empty(t, jobs)
+ }
++
++func TestMergedJSONJobsAddsOnlyNativeTiming(t *testing.T) {
++	workflow, scaleSet := testJobListings()
++	jobs := mergedJSONJobs(workflow, scaleSet)
++	legacyWorkflow, err := json.Marshal(workflow[0])
++	require.NoError(t, err)
++	renderedWorkflow, err := json.Marshal(jobs[0])
++	require.NoError(t, err)
++	require.Equal(t, legacyWorkflow, renderedWorkflow)
++
++	legacyNative, err := json.Marshal(scaleSetJobAsJob(scaleSet[0]))
++	require.NoError(t, err)
++	renderedNative, err := json.Marshal(jobs[1])
++	require.NoError(t, err)
++	timing, err := json.Marshal(nativeJobTiming{
++		QueueTime:          scaleSet[0].QueueTime,
++		ScaleSetAssignTime: scaleSet[0].ScaleSetAssignTime,
++	})
++	require.NoError(t, err)
++	require.Equal(t,
++		strings.TrimSuffix(string(legacyNative), "}")+","+`"native_timing":`+string(timing)+"}",
++		string(renderedNative))
++}

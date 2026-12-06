@@ -5,3 +5,4 @@
 0006-scaleset-usable-runner-count.patch
 0007-scaleset-capacity-preference.patch
 0008-fleet-event-outbox.patch
+0009-cli-native-job-timing.patch

@@ -37,6 +37,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
           go-version: '1.26.2'
@@ -67,6 +68,25 @@ jobs:
           make go-test TEST_ARGS="-parallel=4"
           VERSION=158fe569f61a491198501162805be4cd0c843da0 make build
           sha256sum bin/garm bin/garm-cli
+      - name: Package the CLI artifact
+        env:
+          FORK_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          cli_artifact="$RUNNER_TEMP/garm-cli"
+          mkdir -p "$cli_artifact"
+          install -m 0755 bin/garm-cli "$cli_artifact/garm-cli"
+          {
+            printf 'fork_head=%s\n' "$FORK_HEAD"
+            printf 'upstream_base=%s\n' 158fe569f61a491198501162805be4cd0c843da0
+            printf 'applied_tree=%s\n' "$(git rev-parse 'HEAD^{tree}')"
+          } > "$cli_artifact/source.txt"
+          (cd "$cli_artifact" && sha256sum garm-cli | tee SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: garm-cli-${{ github.event.pull_request.head.sha }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/garm-cli/
+          if-no-files-found: error
 
   update:
     if: github.event_name != 'pull_request'
