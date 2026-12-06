@@ -40,7 +40,7 @@ index d8784943..27e7067e 100644
  	sort.SliceStable(jobs, func(i, j int) bool {
  		if !jobs[i].CreatedAt.Equal(jobs[j].CreatedAt) {
 diff --git a/cmd/garm-cli/cmd/jobs_test.go b/cmd/garm-cli/cmd/jobs_test.go
-index 79e91a21..5f8fa284 100644
+index 79e91a21..fbcac5f8 100644
 --- a/cmd/garm-cli/cmd/jobs_test.go
 +++ b/cmd/garm-cli/cmd/jobs_test.go
 @@ -14,7 +14,9 @@
@@ -53,7 +53,7 @@ index 79e91a21..5f8fa284 100644
  	"testing"
  	"time"
  
-@@ -173,3 +175,26 @@ func TestMergedJSONJobsEmptyIsNotNull(t *testing.T) {
+@@ -173,3 +175,49 @@ func TestMergedJSONJobsEmptyIsNotNull(t *testing.T) {
  	require.NotNil(t, jobs, "an empty listing must serialize as [] rather than null")
  	require.Empty(t, jobs)
  }
@@ -79,4 +79,27 @@ index 79e91a21..5f8fa284 100644
 +	require.Equal(t,
 +		strings.TrimSuffix(string(legacyNative), "}")+","+`"native_timing":`+string(timing)+"}",
 +		string(renderedNative))
++}
++
++func TestMergedJSONJobsPreservesCapturedAssignmentClock(t *testing.T) {
++	// Clock-only projection of the first retained GARM row in CIFast at
++	// tests/fixtures/ci-run-tracker-20261113/garm-jobs.json. The year-1
++	// queue clock is the native sentinel for an absent timestamp.
++	const captured = `{
++		"queue_time": "0001-01-01T00:00:00Z",
++		"scaleset_assign_time": "2026-11-13T09:56:44.735125035Z"
++	}`
++	var native params.ScaleSetJob
++	require.NoError(t, json.Unmarshal([]byte(captured), &native))
++	raw, err := json.Marshal(mergedJSONJobs(nil, []params.ScaleSetJob{native}))
++	require.NoError(t, err)
++	var rendered []struct {
++		NativeTiming map[string]string `json:"native_timing"`
++	}
++	require.NoError(t, json.Unmarshal(raw, &rendered))
++	require.Len(t, rendered, 1)
++	require.Equal(t, map[string]string{
++		"queue_time":           "0001-01-01T00:00:00Z",
++		"scaleset_assign_time": "2026-11-13T09:56:44.735125035Z",
++	}, rendered[0].NativeTiming)
 +}
