@@ -103,10 +103,13 @@ jobs:
 
       - name: Upload GARM and e2e logs
         if: always()
+        # A full artifact store must not change the integration test result.
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: garm-logs
           path: /artifacts-logs
+          retention-days: 1
 
       - name: Cleanup orphan GARM resources via GitHub API
         if: always()
