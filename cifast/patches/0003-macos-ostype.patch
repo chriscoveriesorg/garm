@@ -8,19 +8,11 @@ osx names and the GitHub tools download label "osx" in util, accepts it
 in runner supportedOSType and CreateTemplateParams validation. Lets a
 scale set be declared macos/arm64 instead of faking linux/arm64.
 ---
- params/requests.go                                |  2 +-
- runner/types.go                                   |  1 +
- runner/types_test.go                              | 15 +++++++++++++++
- .../garm-provider-common/params/params.go         |  4 +++-
- .../cloudbase/garm-provider-common/util/util.go   |  6 ++++++
- 5 files changed, 26 insertions(+), 2 deletions(-)
- create mode 100644 runner/types_test.go
-
 diff --git a/params/requests.go b/params/requests.go
-index 81794bda..a15cd0bc 100644
+index 892a0884cb253a8839b65337231bfae08e6c7eb8..3c500301fffc783d340c2fdf19036006e2564d62 100644
 --- a/params/requests.go
 +++ b/params/requests.go
-@@ -995,7 +995,7 @@ func (c *CreateTemplateParams) Validate() error {
+@@ -1018,7 +1018,7 @@ func (c *CreateTemplateParams) Validate() error {
  	}
  
  	switch c.OSType {
@@ -30,7 +22,7 @@ index 81794bda..a15cd0bc 100644
  		return fmt.Errorf("invalid OS type: %q", c.OSType)
  	}
 diff --git a/runner/types.go b/runner/types.go
-index ee41188a..73644ef3 100644
+index 580feb4630168ce630447bac5ca1160a5c2c992c..d4f703c32e6cb4253c8915b2a6580150c596c7b9 100644
 --- a/runner/types.go
 +++ b/runner/types.go
 @@ -29,6 +29,7 @@ var (
@@ -40,10 +32,10 @@ index ee41188a..73644ef3 100644
 +		params.MacOS:   {},
  	}
  
- 	// These are the architectures that Github supports.
+ 	// These are the architectures GARM can find runner tools for. Upstream
 diff --git a/runner/types_test.go b/runner/types_test.go
 new file mode 100644
-index 00000000..fd455ef0
+index 0000000000000000000000000000000000000000..fd455ef0dbd43b11033255f30f055e18a996bebf
 --- /dev/null
 +++ b/runner/types_test.go
 @@ -0,0 +1,15 @@
@@ -63,29 +55,28 @@ index 00000000..fd455ef0
 +	require.False(t, IsSupportedOSType(params.Unknown))
 +}
 diff --git a/vendor/github.com/cloudbase/garm-provider-common/params/params.go b/vendor/github.com/cloudbase/garm-provider-common/params/params.go
-index a4e55291..e9faaeda 100644
+index 5b0ad589f814da0cb7f6721c2e4a47abfddbc62a..c0bfd90697eb8c04407c2e8f9e5f88279de560b7 100644
 --- a/vendor/github.com/cloudbase/garm-provider-common/params/params.go
 +++ b/vendor/github.com/cloudbase/garm-provider-common/params/params.go
-@@ -30,6 +30,7 @@ type (
- const (
+@@ -31,6 +31,7 @@ const (
  	Windows OSType = "windows"
  	Linux   OSType = "linux"
+ 	Darwin  OSType = "darwin"
 +	MacOS   OSType = "macos"
  	Unknown OSType = "unknown"
  )
  
-@@ -205,7 +206,8 @@ type ProviderInstance struct {
- 	// instance.
+@@ -210,7 +211,7 @@ type ProviderInstance struct {
  	Name string `json:"name,omitempty"`
  
--	// OSType is the operating system type. For now, only Linux and
-+	// OSType is the operating system type. For now, Linux, Windows
-+	// and macOS are
- 	// Windows are supported.
+ 	// OSType is the operating system type. Supported values are Linux,
+-	// Windows and Darwin.
++	// Windows, Darwin and macOS.
  	OSType OSType `json:"os_type,omitempty"`
  
+ 	// OSName is the name of the OS. Eg: ubuntu, centos, etc.
 diff --git a/vendor/github.com/cloudbase/garm-provider-common/util/util.go b/vendor/github.com/cloudbase/garm-provider-common/util/util.go
-index 2dd879e3..8a9b65fa 100644
+index a84a8c8a9cae52b322ae759d5512de18fd744a71..2f3b4fa12b789db8cb6a11f3c47575247a76deb3 100644
 --- a/vendor/github.com/cloudbase/garm-provider-common/util/util.go
 +++ b/vendor/github.com/cloudbase/garm-provider-common/util/util.go
 @@ -68,6 +68,10 @@ var (
@@ -98,11 +89,11 @@ index 2dd879e3..8a9b65fa 100644
 +		"os x":       params.MacOS,
  	}
  
- 	githubArchMapping map[string]string = map[string]string{
-@@ -83,12 +87,14 @@ var (
- 	githubOSTypeMap map[string]string = map[string]string{
+ 	// githubArchMapping maps the CPU architecture names reported by providers
+@@ -95,12 +99,14 @@ var (
  		"linux":   "linux",
  		"windows": "win",
+ 		"darwin":  "osx",
 +		"macos":   "osx",
  	}
  
@@ -114,6 +105,3 @@ index 2dd879e3..8a9b65fa 100644
  	}
  )
  
--- 
-2.43.0
-

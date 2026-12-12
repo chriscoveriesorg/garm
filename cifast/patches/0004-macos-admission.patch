@@ -1,5 +1,5 @@
 diff --git a/cmd/garm-cli/cmd/templates.go b/cmd/garm-cli/cmd/templates.go
-index d6d74b8e..5083358e 100644
+index d6d74b8ece1e1a6478c90bface5dc29fc485c50c..5083358e9bcd49f7243889da1c082625a4594a75 100644
 --- a/cmd/garm-cli/cmd/templates.go
 +++ b/cmd/garm-cli/cmd/templates.go
 @@ -48,7 +48,7 @@ var templatesCmd = &cobra.Command{
@@ -45,7 +45,7 @@ index d6d74b8e..5083358e 100644
  			restoreReq.Body.Forge = forge
 diff --git a/cmd/garm-cli/cmd/templates_macos_test.go b/cmd/garm-cli/cmd/templates_macos_test.go
 new file mode 100644
-index 00000000..31f38c5d
+index 0000000000000000000000000000000000000000..31f38c5d221ab0d090db0753ce690295325f149b
 --- /dev/null
 +++ b/cmd/garm-cli/cmd/templates_macos_test.go
 @@ -0,0 +1,76 @@
@@ -126,7 +126,7 @@ index 00000000..31f38c5d
 +	require.ErrorContains(t, templateRestoreCmd.RunE(templateRestoreCmd, nil), "invalid OS type")
 +}
 diff --git a/internal/templates/templates.go b/internal/templates/templates.go
-index 9535f58d..efa7ca8c 100644
+index 9535f58d0f26ff49671047736a97c7bed06fd14f..efa7ca8cd916b21c7bd4d3047137fa8442235a40 100644
 --- a/internal/templates/templates.go
 +++ b/internal/templates/templates.go
 @@ -71,6 +71,10 @@ func GetTemplateContent(osType commonParams.OSType, forge params.EndpointType) (
@@ -142,7 +142,7 @@ index 9535f58d..efa7ca8c 100644
  		}
 diff --git a/internal/templates/userdata/github_macos_userdata.tmpl b/internal/templates/userdata/github_macos_userdata.tmpl
 new file mode 100644
-index 00000000..a0296255
+index 0000000000000000000000000000000000000000..a0296255cdee489250f2b538825c15fe53b9a31c
 --- /dev/null
 +++ b/internal/templates/userdata/github_macos_userdata.tmpl
 @@ -0,0 +1,3 @@
@@ -151,7 +151,7 @@ index 00000000..a0296255
 +exit 1
 diff --git a/internal/testing/testdata/runner-downloads-20261117.json b/internal/testing/testdata/runner-downloads-20261117.json
 new file mode 100644
-index 00000000..33ba811b
+index 0000000000000000000000000000000000000000..33ba811b29a4b75d749db7ff1b1c63d28d4a1a18
 --- /dev/null
 +++ b/internal/testing/testdata/runner-downloads-20261117.json
 @@ -0,0 +1,44 @@
@@ -201,7 +201,7 @@ index 00000000..33ba811b
 +]
 diff --git a/internal/testing/testdata/runner-downloads-20261117.md b/internal/testing/testdata/runner-downloads-20261117.md
 new file mode 100644
-index 00000000..f086c8e7
+index 0000000000000000000000000000000000000000..f086c8e7ef4de8c9ab1c491fe24f7dacd590c287
 --- /dev/null
 +++ b/internal/testing/testdata/runner-downloads-20261117.md
 @@ -0,0 +1,7 @@
@@ -213,10 +213,10 @@ index 00000000..f086c8e7
 +
 +The Linux bootstrap image/flavor/architecture operands are the fields of the read-only GARM `scaleset show 25 --format json` capture read 2026-11-17: `claw-rust-runner-v4`, `garm-rust-root20-m7-cache`, `amd64`. macOS request transitions and temporary HTTP/provider replies are directed protocol controls, not native VM or GitHub set-creation captures.
 diff --git a/params/requests.go b/params/requests.go
-index a15cd0bc..6a565429 100644
+index 3c500301fffc783d340c2fdf19036006e2564d62..c628fad0dc2dfcc4677d9aa62273903e70303340 100644
 --- a/params/requests.go
 +++ b/params/requests.go
-@@ -999,6 +999,9 @@ func (c *CreateTemplateParams) Validate() error {
+@@ -1022,6 +1022,9 @@ func (c *CreateTemplateParams) Validate() error {
  	default:
  		return fmt.Errorf("invalid OS type: %q", c.OSType)
  	}
@@ -228,7 +228,7 @@ index a15cd0bc..6a565429 100644
  	case GithubEndpointType, GiteaEndpointType:
 diff --git a/runner/macos_admission_test.go b/runner/macos_admission_test.go
 new file mode 100644
-index 00000000..9f7dbd05
+index 0000000000000000000000000000000000000000..9f7dbd058845f221d717b73b158a982f54097afc
 --- /dev/null
 +++ b/runner/macos_admission_test.go
 @@ -0,0 +1,172 @@
@@ -405,7 +405,7 @@ index 00000000..9f7dbd05
 +	require.Equal(t, "macos", string(commonParams.MacOS))
 +}
 diff --git a/runner/scalesets.go b/runner/scalesets.go
-index 99ae2547..994888b5 100644
+index 99ae2547ca3c0b83c3861175b14de3f1d89dcb69..994888b546cf179751ebebfca89d1078c34db73d 100644
 --- a/runner/scalesets.go
 +++ b/runner/scalesets.go
 @@ -21,6 +21,7 @@ import (
@@ -429,25 +429,21 @@ index 99ae2547..994888b5 100644
  	if param.RunnerBootstrapTimeout == 0 {
  		param.RunnerBootstrapTimeout = appdefaults.DefaultRunnerBootstrapTimeout
 diff --git a/vendor/github.com/cloudbase/garm-provider-common/util/util.go b/vendor/github.com/cloudbase/garm-provider-common/util/util.go
-index 8a9b65fa..d8361a35 100644
+index 2f3b4fa12b789db8cb6a11f3c47575247a76deb3..a48af99941c2f7408854ed6fdd069dea717a2408 100644
 --- a/vendor/github.com/cloudbase/garm-provider-common/util/util.go
 +++ b/vendor/github.com/cloudbase/garm-provider-common/util/util.go
-@@ -193,10 +193,11 @@ func OSToOSType(os string) (params.OSType, error) {
- }
- 
+@@ -207,7 +207,7 @@ func OSToOSType(os string) (params.OSType, error) {
  func GetTools(osType params.OSType, osArch params.OSArch, tools []params.RunnerApplicationDownload) (params.RunnerApplicationDownload, error) {
--	// Validate image OS. Linux only for now.
-+	// Validate the runner platform before selecting the GitHub tool.
+ 	// Validate the runner OS.
  	switch osType {
- 	case params.Linux:
- 	case params.Windows:
-+	case params.MacOS:
+-	case params.Linux, params.Windows, params.Darwin:
++	case params.Linux, params.Windows, params.Darwin, params.MacOS:
  	default:
  		return params.RunnerApplicationDownload{}, fmt.Errorf("unsupported OS type: %s", osType)
  	}
 diff --git a/workers/provider/macos_bootstrap_test.go b/workers/provider/macos_bootstrap_test.go
 new file mode 100644
-index 00000000..ce22bf34
+index 0000000000000000000000000000000000000000..ce22bf3478690184570268dbe84ce492ae89c8b5
 --- /dev/null
 +++ b/workers/provider/macos_bootstrap_test.go
 @@ -0,0 +1,97 @@
