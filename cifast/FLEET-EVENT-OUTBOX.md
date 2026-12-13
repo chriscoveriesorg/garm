@@ -1,5 +1,7 @@
 # Fleet event outbox
 
+The five-patch candidate for upstream `a83f9962` excludes this optional patch. The following contract describes builds with 0008 enabled.
+
 The scale-set listener projects each received job batch into the outbox before running the handlers or acknowledging the broker message. A failed append leaves the message unacknowledged. An undecodable batch records a `job_message_gap` with its set, message ID and receipt time before the listener acknowledges it. The raw body stays outside the record. Redelivery of an identical job observation retains its first committed sequence. The event identity includes native phase, set, job, request and runner identities, native times, repository, labels and result. A later observation with more evidence is retained. If the broker omits a job ID, the event retains the message ID and position and leaves the job identity unknown.
 
 Runner create, changed status and delete persist their events in the same DB transaction as the mutation, for both scale-set and pool runners. An address or heartbeat update with unchanged status emits no event. The event payload includes the set or pool identity, provider key, runner identity and state. It excludes instance metadata, JIT configuration, message-session credentials and raw payloads.
