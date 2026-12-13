@@ -37,7 +37,7 @@ type keyMutex struct {
 
 type lockWithIdent struct {
 	mux      sync.Mutex
-        identMux sync.RWMutex
+	identMux sync.RWMutex
 	ident    string
 	isLocked atomic.Bool
 }
@@ -51,9 +51,9 @@ func (k *keyMutex) TryLock(key, identifier string) bool {
 	keyMux := mux.(*lockWithIdent)
 	locked := keyMux.mux.TryLock()
 	if locked {
-                keyMux.identMux.Lock()
+		keyMux.identMux.Lock()
 		keyMux.ident = identifier
-                keyMux.identMux.Unlock()
+		keyMux.identMux.Unlock()
 		keyMux.isLocked.Store(true)
 	}
 
@@ -66,19 +66,19 @@ func (k *keyMutex) Lock(key, identifier string) {
 	})
 	keyMux := mux.(*lockWithIdent)
 	keyMux.mux.Lock()
-        keyMux.identMux.Lock()
+	keyMux.identMux.Lock()
 	keyMux.ident = identifier
-        keyMux.identMux.Unlock()
+	keyMux.identMux.Unlock()
 	keyMux.isLocked.Store(true)
 }
 
 func (k *keyMutex) LockWithContext(ctx context.Context, key, identifier string) error {
-        if err := ctx.Err(); err != nil {
-                return err
-        }
-        if k.TryLock(key, identifier) {
-                return nil
-        }
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if k.TryLock(key, identifier) {
+		return nil
+	}
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -88,12 +88,12 @@ func (k *keyMutex) LockWithContext(ctx context.Context, key, identifier string) 
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-                        if err := ctx.Err(); err != nil {
-                                return err
-                        }
-                        if k.TryLock(key, identifier) {
-                                return nil
-                        }
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if k.TryLock(key, identifier) {
+				return nil
+			}
 		}
 	}
 }
@@ -105,9 +105,9 @@ func (k *keyMutex) Unlock(key string, remove bool) {
 	}
 	keyMux := mux.(*lockWithIdent)
 	if keyMux.isLocked.CompareAndSwap(true, false) {
-                keyMux.identMux.Lock()
-                keyMux.ident = ""
-                keyMux.identMux.Unlock()
+		keyMux.identMux.Lock()
+		keyMux.ident = ""
+		keyMux.identMux.Unlock()
 		keyMux.mux.Unlock()
 	}
 	if remove {
@@ -125,12 +125,12 @@ func (k *keyMutex) LockedBy(key string) (string, bool) {
 		return "", false
 	}
 	keyMux := mux.(*lockWithIdent)
-        keyMux.identMux.RLock()
-        ident := keyMux.ident
-        keyMux.identMux.RUnlock()
-        if ident == "" {
+	keyMux.identMux.RLock()
+	ident := keyMux.ident
+	keyMux.identMux.RUnlock()
+	if ident == "" {
 		return "", false
 	}
 
-        return ident, true
+	return ident, true
 }

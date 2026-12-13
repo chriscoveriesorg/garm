@@ -63,16 +63,16 @@ func LockWithContext(ctx context.Context, key, identifier string) (err error) {
 
 	_, filename, line, _ := runtime.Caller(1)
 	slog.Debug("attempting to lock with context", "key", key, "identifier", identifier, "caller", fmt.Sprintf("%s:%d", filename, line))
-        defer func() {
-                if err != nil {
-                        slog.Debug("failed to acquire lock with context", "key", key, "identifier", identifier, "error", err, "caller", fmt.Sprintf("%s:%d", filename, line))
-                        return
-                }
-                slog.Debug("lock acquired", "key", key, "identifier", identifier, "caller", fmt.Sprintf("%s:%d", filename, line))
-        }()
+	defer func() {
+		if err != nil {
+			slog.Debug("failed to acquire lock with context", "key", key, "identifier", identifier, "error", err, "caller", fmt.Sprintf("%s:%d", filename, line))
+			return
+		}
+		slog.Debug("lock acquired", "key", key, "identifier", identifier, "caller", fmt.Sprintf("%s:%d", filename, line))
+	}()
 
-        err = locker.LockWithContext(ctx, key, identifier)
-        return err
+	err = locker.LockWithContext(ctx, key, identifier)
+	return err
 }
 
 func Unlock(key string, remove bool) {
