@@ -1,0 +1,242 @@
+diff --git a/locking/local_locker.go b/locking/local_locker.go
+index fca9f63..bf22169 100644
+--- a/locking/local_locker.go
++++ b/locking/local_locker.go
+@@ -37,6 +37,7 @@ type keyMutex struct {
+ 
+ type lockWithIdent struct {
+ 	mux      sync.Mutex
++	identMux sync.RWMutex
+ 	ident    string
+ 	isLocked atomic.Bool
+ }
+@@ -50,7 +51,9 @@ func (k *keyMutex) TryLock(key, identifier string) bool {
+ 	keyMux := mux.(*lockWithIdent)
+ 	locked := keyMux.mux.TryLock()
+ 	if locked {
++		keyMux.identMux.Lock()
+ 		keyMux.ident = identifier
++		keyMux.identMux.Unlock()
+ 		keyMux.isLocked.Store(true)
+ 	}
+ 
+@@ -63,22 +66,34 @@ func (k *keyMutex) Lock(key, identifier string) {
+ 	})
+ 	keyMux := mux.(*lockWithIdent)
+ 	keyMux.mux.Lock()
++	keyMux.identMux.Lock()
+ 	keyMux.ident = identifier
++	keyMux.identMux.Unlock()
+ 	keyMux.isLocked.Store(true)
+ }
+ 
+ func (k *keyMutex) LockWithContext(ctx context.Context, key, identifier string) error {
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	if k.TryLock(key, identifier) {
++		return nil
++	}
++
+ 	ticker := time.NewTicker(time.Second)
+ 	defer ticker.Stop()
+ 
+ 	for {
+-		if k.TryLock(key, identifier) {
+-			return nil
+-		}
+ 		select {
+ 		case <-ctx.Done():
+ 			return ctx.Err()
+ 		case <-ticker.C:
++			if err := ctx.Err(); err != nil {
++				return err
++			}
++			if k.TryLock(key, identifier) {
++				return nil
++			}
+ 		}
+ 	}
+ }
+@@ -89,8 +104,10 @@ func (k *keyMutex) Unlock(key string, remove bool) {
+ 		return
+ 	}
+ 	keyMux := mux.(*lockWithIdent)
+-	keyMux.ident = ""
+ 	if keyMux.isLocked.CompareAndSwap(true, false) {
++		keyMux.identMux.Lock()
++		keyMux.ident = ""
++		keyMux.identMux.Unlock()
+ 		keyMux.mux.Unlock()
+ 	}
+ 	if remove {
+@@ -108,9 +125,12 @@ func (k *keyMutex) LockedBy(key string) (string, bool) {
+ 		return "", false
+ 	}
+ 	keyMux := mux.(*lockWithIdent)
+-	if keyMux.ident == "" {
++	keyMux.identMux.RLock()
++	ident := keyMux.ident
++	keyMux.identMux.RUnlock()
++	if ident == "" {
+ 		return "", false
+ 	}
+ 
+-	return keyMux.ident, true
++	return ident, true
+ }
+diff --git a/locking/local_locker_context_test.go b/locking/local_locker_context_test.go
+new file mode 100644
+index 0000000..b14d5b7
+--- /dev/null
++++ b/locking/local_locker_context_test.go
+@@ -0,0 +1,118 @@
++// Copyright 2026 Cloudbase Solutions SRL
++//
++//    Licensed under the Apache License, Version 2.0 (the "License"); you may
++//    not use this file except in compliance with the License. You may obtain
++//    a copy of the License at
++//
++//         http://www.apache.org/licenses/LICENSE-2.0
++//
++//    Unless required by applicable law or agreed to in writing, software
++//    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++//    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++//    License for the specific language governing permissions and limitations
++//    under the License.
++
++package locking
++
++import (
++	"context"
++	"errors"
++	"sync"
++	"testing"
++	"time"
++)
++
++func TestLocalLockerLockWithContextAlreadyCanceled(t *testing.T) {
++	t.Parallel()
++
++	mux := &keyMutex{}
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++
++	err := mux.LockWithContext(ctx, "canceled-key", "holder-1")
++	if !errors.Is(err, context.Canceled) {
++		t.Fatalf("expected context.Canceled, got %v", err)
++	}
++
++	if ident, ok := mux.LockedBy("canceled-key"); ok || ident != "" {
++		t.Fatalf("expected key to remain unlocked, got ident=%q ok=%v", ident, ok)
++	}
++
++	if !mux.TryLock("canceled-key", "holder-2") {
++		t.Fatalf("expected TryLock to succeed after canceled LockWithContext")
++	}
++	mux.Unlock("canceled-key", true)
++}
++
++func TestLocalLockerLockWithContextUncontendedAndTimeout(t *testing.T) {
++	t.Parallel()
++
++	mux := &keyMutex{}
++	if err := mux.LockWithContext(context.Background(), "ctx-key", "holder-1"); err != nil {
++		t.Fatalf("expected uncontended LockWithContext to succeed, got %v", err)
++	}
++
++	ident, ok := mux.LockedBy("ctx-key")
++	if !ok || ident != "holder-1" {
++		t.Fatalf("expected LockedBy=(holder-1, true), got (%q, %v)", ident, ok)
++	}
++
++	timeoutCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
++	defer cancel()
++
++	err := mux.LockWithContext(timeoutCtx, "ctx-key", "holder-2")
++	if !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
++	}
++
++	ident, ok = mux.LockedBy("ctx-key")
++	if !ok || ident != "holder-1" {
++		t.Fatalf("expected holder-1 to retain lock after waiter timeout, got (%q, %v)", ident, ok)
++	}
++
++	mux.Unlock("ctx-key", true)
++	if ident, ok := mux.LockedBy("ctx-key"); ok || ident != "" {
++		t.Fatalf("expected key to be unlocked, got (%q, %v)", ident, ok)
++	}
++}
++
++func TestLocalLockerConcurrentLockedByNoRace(t *testing.T) {
++	t.Parallel()
++
++	mux := &keyMutex{}
++	const key = "race-key"
++	const iterations = 200
++
++	var wg sync.WaitGroup
++	wg.Add(3)
++
++	go func() {
++		defer wg.Done()
++		for range iterations {
++			mux.Lock(key, "locker-a")
++			mux.Unlock(key, false)
++		}
++	}()
++
++	go func() {
++		defer wg.Done()
++		for range iterations {
++			if mux.TryLock(key, "locker-b") {
++				mux.Unlock(key, false)
++			}
++		}
++	}()
++
++	go func() {
++		defer wg.Done()
++		for range iterations * 2 {
++			ident, ok := mux.LockedBy(key)
++			if ok && ident != "locker-a" && ident != "locker-b" {
++				t.Errorf("unexpected lock identifier: %q", ident)
++			}
++		}
++	}()
++
++	wg.Wait()
++	mux.Delete(key)
++}
+diff --git a/locking/locking.go b/locking/locking.go
+index dd3ab6d..880a3d7 100644
+--- a/locking/locking.go
++++ b/locking/locking.go
+@@ -56,16 +56,23 @@ func Lock(key, identifier string) {
+ 	locker.Lock(key, identifier)
+ }
+ 
+-func LockWithContext(ctx context.Context, key, identifier string) error {
++func LockWithContext(ctx context.Context, key, identifier string) (err error) {
+ 	if locker == nil {
+ 		panic("no locker is registered")
+ 	}
+ 
+ 	_, filename, line, _ := runtime.Caller(1)
+ 	slog.Debug("attempting to lock with context", "key", key, "identifier", identifier, "caller", fmt.Sprintf("%s:%d", filename, line))
+-	defer slog.Debug("lock acquired", "key", key, "identifier", identifier, "caller", fmt.Sprintf("%s:%d", filename, line))
++	defer func() {
++		if err != nil {
++			slog.Debug("failed to acquire lock with context", "key", key, "identifier", identifier, "error", err, "caller", fmt.Sprintf("%s:%d", filename, line))
++			return
++		}
++		slog.Debug("lock acquired", "key", key, "identifier", identifier, "caller", fmt.Sprintf("%s:%d", filename, line))
++	}()
+ 
+-	return locker.LockWithContext(ctx, key, identifier)
++	err = locker.LockWithContext(ctx, key, identifier)
++	return err
+ }
+ 
+ func Unlock(key string, remove bool) {
