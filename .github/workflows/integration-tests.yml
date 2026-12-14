@@ -6,6 +6,7 @@ on:
 
 jobs:
   integration-tests:
+    if: github.event_name != 'schedule' || github.repository == 'cloudbase/garm'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout

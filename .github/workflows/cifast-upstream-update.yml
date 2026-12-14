@@ -22,6 +22,10 @@ permissions:
   contents: write
   pull-requests: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   patch-tests:
     if: github.event_name == 'pull_request'
@@ -37,11 +41,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
-        with:
-          go-version: '1.26.2'
-          check-latest: false
-          cache: false
       - name: Apply the reviewed series to the deployed upstream base
         run: |
           set -euo pipefail
@@ -59,6 +58,16 @@ jobs:
             git commit -qm "Apply $patch"
           done < "$RUNNER_TEMP/patches/series"
           git rev-parse HEAD 'HEAD^{tree}'
+      # Key the cache from the applied tree, which can differ from the checkout.
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: '1.26.2'
+          check-latest: false
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            vendor/modules.txt
       - name: Test the applied tree and build both binaries
         run: |
           set -euo pipefail
@@ -80,11 +89,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
-        with:
-          go-version: '1.26.2'
-          check-latest: false
-          cache: false
       - name: Rebase the patch series onto the upstream ref
         id: rebase
         env:
@@ -135,6 +139,15 @@ jobs:
           echo "dropped=$(printf '%s ' "${DROPPED[@]:-}")" >> "$GITHUB_OUTPUT"
           echo "applied_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "applied_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.26.2'
+          check-latest: false
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            vendor/modules.txt
       - name: Test and build
         env:
           UPSTREAM_SHA: ${{ steps.rebase.outputs.upstream_sha }}
