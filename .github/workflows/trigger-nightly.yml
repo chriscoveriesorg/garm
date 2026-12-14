@@ -5,6 +5,7 @@ on:
 
 jobs:
   call-build-and-push:
+    if: github.repository == 'cloudbase/garm'
     uses: ./.github/workflows/build-and-push.yml
     with:
       ref: "main"
