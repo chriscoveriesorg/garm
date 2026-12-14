@@ -23,7 +23,8 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A manual request must never replace another pending upstream ref.
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -89,6 +90,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.26.2'
+          check-latest: false
+          cache: false
       - name: Rebase the patch series onto the upstream ref
         id: rebase
         env:
@@ -139,15 +145,6 @@ jobs:
           echo "dropped=$(printf '%s ' "${DROPPED[@]:-}")" >> "$GITHUB_OUTPUT"
           echo "applied_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "applied_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
-        with:
-          go-version: '1.26.2'
-          check-latest: false
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            go.sum
-            vendor/modules.txt
       - name: Test and build
         env:
           UPSTREAM_SHA: ${{ steps.rebase.outputs.upstream_sha }}
