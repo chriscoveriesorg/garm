@@ -1751,6 +1751,50 @@ func (c *CacheTestSuite) TestConcurrentCredentialsAndEntityAccessDoesNotDeadlock
 	}
 }
 
+func (c *CacheTestSuite) TestUpdateCredentialsUsingEndpoint() {
+	endpoint := func(name string, endpointType params.EndpointType, baseURL string) params.ForgeEndpoint {
+		return params.ForgeEndpoint{Name: name, EndpointType: endpointType, BaseURL: baseURL}
+	}
+	credentials := func(id uint, ep params.ForgeEndpoint) params.ForgeCredentials {
+		return params.ForgeCredentials{ID: id, ForgeType: ep.EndpointType, Endpoint: ep}
+	}
+	seed := func(ep params.ForgeEndpoint) {
+		SetGithubCredentials(credentials(1, ep))
+		SetGiteaCredentials(credentials(2, ep))
+	}
+	old := endpoint("forge", params.AutoEndpointType, "old")
+
+	// A GitHub endpoint only refreshes the GitHub cache.
+	seed(old)
+	UpdateCredentialsUsingEndpoint(endpoint("forge", params.GithubEndpointType, "github"))
+	githubCreds, ok := GetGithubCredentials(1)
+	c.Require().True(ok)
+	c.Require().Equal("github", githubCreds.Endpoint.BaseURL)
+	giteaCreds, ok := GetGiteaCredentials(2)
+	c.Require().True(ok)
+	c.Require().Equal("old", giteaCreds.Endpoint.BaseURL)
+
+	// A Gitea endpoint only refreshes the Gitea cache.
+	seed(old)
+	UpdateCredentialsUsingEndpoint(endpoint("forge", params.GiteaEndpointType, "gitea"))
+	githubCreds, ok = GetGithubCredentials(1)
+	c.Require().True(ok)
+	c.Require().Equal("old", githubCreds.Endpoint.BaseURL)
+	giteaCreds, ok = GetGiteaCredentials(2)
+	c.Require().True(ok)
+	c.Require().Equal("gitea", giteaCreds.Endpoint.BaseURL)
+
+	// An endpoint whose type is unset may serve either forge: refresh both.
+	seed(old)
+	UpdateCredentialsUsingEndpoint(endpoint("forge", params.AutoEndpointType, "auto"))
+	githubCreds, ok = GetGithubCredentials(1)
+	c.Require().True(ok)
+	c.Require().Equal("auto", githubCreds.Endpoint.BaseURL)
+	giteaCreds, ok = GetGiteaCredentials(2)
+	c.Require().True(ok)
+	c.Require().Equal("auto", giteaCreds.Endpoint.BaseURL)
+}
+
 func TestCacheTestSuite(t *testing.T) {
 	t.Parallel()
 	suite.Run(t, new(CacheTestSuite))
