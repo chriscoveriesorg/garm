@@ -123,9 +123,9 @@ jobs:
               continue
             fi
             if ! git apply --3way "$file"; then
-              git reset --hard HEAD || true
               echo "::error::rebase conflict applying $patch — an agent must resolve it"
               git status --short | grep -E '^(UU|AA|DU|UD)' || true
+              git reset --hard HEAD || true
               exit 1
             fi
             git commit -qm "cifast patch: $patch"
