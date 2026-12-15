@@ -42,6 +42,12 @@ then accepts an assignment after its advertisement is restored. The source
 and tests prove the value GARM sends. Actual assignment is observed in the
 controller journal during the seat's window.
 
-Build the patched 158fe569 source through the existing CIFAST upstream update
+Build the patched v0.2.2 candidate through the existing CIFAST upstream update
 workflow. Its prerelease contains `garm`, `garm-cli`, `SHA256SUMS`, and the
 manifest binding the patch and applied tree.
+
+The v0.2.2 candidate includes upstream usable-runner accounting in
+workers/scaleset/scaleset.go and its scale-down tests. The series skips
+0006 on this base. Keep the archived patch for the deployed base.
+Upstream counts runners being deleted against the maximum while excluding
+them from available capacity. The preference in 0007 remains separate.

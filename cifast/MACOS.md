@@ -28,7 +28,7 @@ remain unsupported. No Linux relabel or copied Linux installer is supplied.
 Linux/Windows behavior and the strict template OS/forge gates remain intact.
 
 The PR check replays all patches at upstream
-`158fe569f61a491198501162805be4cd0c843da0`, runs the full vendored Go suite,
+`fdb779af3b7e467cb71c6a77be2187e41bdfcef8`, runs the full vendored Go suite,
 and builds both binaries on a GitHub-hosted runner. No artifact-quota upload is
 used. The release workflow records upstream, patch-source and applied-tree
 identities, each patch SHA256, and server **and** CLI SHA256s as release assets.
