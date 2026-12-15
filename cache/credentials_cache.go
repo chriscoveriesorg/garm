@@ -119,7 +119,17 @@ func GetAllGiteaCredentialsAsMap() map[uint]params.ForgeCredentials {
 }
 
 func UpdateCredentialsUsingEndpoint(ep params.ForgeEndpoint) {
-	giteaCredentialsCache.UpdateCredentialsUsingEndpoint(ep)
+	switch ep.EndpointType {
+	case params.GithubEndpointType:
+		credentialsCache.UpdateCredentialsUsingEndpoint(ep)
+	case params.GiteaEndpointType:
+		giteaCredentialsCache.UpdateCredentialsUsingEndpoint(ep)
+	default:
+		// An unset endpoint type does not say which forge the endpoint
+		// serves, so refresh both caches.
+		credentialsCache.UpdateCredentialsUsingEndpoint(ep)
+		giteaCredentialsCache.UpdateCredentialsUsingEndpoint(ep)
+	}
 }
 
 // GetForgeCredentials returns the cached credentials with the given ID for

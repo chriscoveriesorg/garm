@@ -50,7 +50,7 @@ while IFS= read -r patch; do
 done < "$RUNNER_TEMP/patches/series"
 tree=$(git rev-parse 'HEAD^{tree}')
 if [[ $upstream == "$REVIEWED_UPSTREAM" ]]; then
-    test "${#kept[@]}" = 5
+    test "${#kept[@]}" = 7
     test "$tree" = "$REVIEWED_TREE"
 fi
 {
