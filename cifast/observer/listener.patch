@@ -1,0 +1,84 @@
+--- a/workers/scaleset/scaleset_listener.go
++++ b/workers/scaleset/scaleset_listener.go
+@@ -18,6 +18,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"log/slog"
++	"os"
+ 	"strconv"
+ 	"sync"
+ 	"sync/atomic"
+@@ -64,6 +65,7 @@
+ 	scaleSetHelper scaleSetHelper
+ 	capacity       *capacityPolicy
+ 	messageSession *scalesets.MessageSession
++	observation    *offerObservation
+ 
+ 	mux        sync.Mutex
+ 	running    atomic.Bool
+@@ -105,6 +107,7 @@
+ 		return fmt.Errorf("creating message session: %w", err)
+ 	}
+ 	l.messageSession = session
++	l.observation = observeSession(scaleSet, os.Getenv("CIFAST_OBSERVE_SET"), &observedSession)
+ 	l.quit = make(chan struct{})
+ 	l.running.Store(true)
+ 	l.capacity.observe(scaleSet.ID, session.InitialStatistics())
+@@ -165,6 +168,12 @@
+ func (l *scaleSetListener) handleSessionMessage(msg params.RunnerScaleSetMessage) {
+ 	l.mux.Lock()
+ 	defer l.mux.Unlock()
++	delivery := l.observation.begin(msg.MessageID)
++	if delivery != nil {
++		delivery.Before = l.lastMessageID
++		delivery.After = l.lastMessageID
++	}
++	defer delivery.finish()
+ 
+ 	if params.ScaleSetMessageType(msg.MessageType) != params.MessageTypeRunnerScaleSetJobMessages {
+ 		slog.DebugContext(l.ctx, "message is not a job message, ignoring")
+@@ -172,6 +181,7 @@
+ 	}
+ 
+ 	body, err := msg.GetJobsFromBody()
++	delivery.project(body, err)
+ 	if err != nil {
+ 		slog.ErrorContext(l.ctx, "getting jobs from body", "error", err)
+ 	}
+@@ -221,9 +231,11 @@
+ 		for idx, job := range availableJobs {
+ 			jobIDs[idx] = job.RunnerRequestID
+ 		}
++		delivery.propose(jobIDs)
+ 		idsAcquired, err := scaleSetClient.AcquireJobs(
+ 			l.listenerCtx, l.scaleSetHelper.GetScaleSet().ScaleSetID,
+ 			l.messageSession.MessageQueueAccessToken(), jobIDs)
++		delivery.result(idsAcquired, err)
+ 		if err != nil {
+ 			// don't mark message as processed. It will be requeued.
+ 			slog.ErrorContext(l.ctx, "acquiring jobs", "error", err)
+@@ -261,6 +273,10 @@
+ 		slog.ErrorContext(l.ctx, "setting last message ID", "error", err)
+ 	} else {
+ 		l.lastMessageID = msg.MessageID
++		if delivery != nil {
++			delivery.Cursor = true
++			delivery.After = l.lastMessageID
++		}
+ 	}
+ 
+ 	if msg.Statistics != nil && msg.Statistics.TotalAssignedJobs >= 0 {
+@@ -269,8 +285,13 @@
+ 		}
+ 	}
+ 
++	if delivery != nil {
++		delivery.AckAttempt = true
++	}
+ 	if err := l.messageSession.DeleteMessage(l.listenerCtx, msg.MessageID); err != nil {
+ 		slog.ErrorContext(l.ctx, "deleting message", "error", err)
++	} else if delivery != nil {
++		delivery.Ack = true
+ 	}
+ }
+ 

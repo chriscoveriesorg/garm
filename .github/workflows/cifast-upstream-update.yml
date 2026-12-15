@@ -45,6 +45,7 @@ jobs:
       - name: Apply the reviewed series to the deployed upstream base
         run: |
           set -euo pipefail
+          cp -r cifast/observer "$RUNNER_TEMP/observer"
           cp -r cifast/patches "$RUNNER_TEMP/patches"
           git fetch --no-tags --quiet https://github.com/cloudbase/garm.git 158fe569f61a491198501162805be4cd0c843da0
           git checkout --detach 158fe569f61a491198501162805be4cd0c843da0
@@ -67,6 +68,15 @@ jobs:
           make go-test TEST_ARGS="-parallel=4"
           VERSION=158fe569f61a491198501162805be4cd0c843da0 make build
           sha256sum bin/garm bin/garm-cli
+
+      - name: Check the isolated observer outside the release series
+        run: |
+          set -euo pipefail
+          git apply --check "$RUNNER_TEMP/observer/listener.patch"
+          git apply "$RUNNER_TEMP/observer/listener.patch"
+          cp "$RUNNER_TEMP/observer/"*.go workers/scaleset/
+          test -z "$(gofmt -l workers/scaleset/{offer_observer,offer_observer_test,scaleset_listener}.go)"
+          go test -mod=vendor -count=1 ./workers/scaleset
 
   update:
     if: github.event_name != 'pull_request'
