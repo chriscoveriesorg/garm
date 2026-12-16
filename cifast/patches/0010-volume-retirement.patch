@@ -54,6 +54,40 @@ index 54f4b09..67f3dfa 100644
 +	return row.Status == commonParams.InstanceDeleting ||
 +		(row.Status == commonParams.InstanceCreating && row.AgentID == 0)
 +}
+diff --git a/database/sql/migrations/0013_retirement_intent.go b/database/sql/migrations/0013_retirement_intent.go
+new file mode 100644
+index 0000000..a801b02
+--- /dev/null
++++ b/database/sql/migrations/0013_retirement_intent.go
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: Apache-2.0
++package migrations
++
++import (
++	"github.com/go-gormigrate/gormigrate/v2"
++	"gorm.io/gorm"
++)
++
++// Existing instances have no retirement claim. Keep the column nullable so
++// upgrading a populated database needs no backfill or replacement table.
++type instance0013 struct {
++	RetirementIntent string
++}
++
++func (instance0013) TableName() string { return "instances" }
++
++func init() {
++	Register(&gormigrate.Migration{
++		ID: "0013_retirement_intent",
++		Migrate: func(tx *gorm.DB) error {
++			m := tx.Migrator()
++			if m.HasColumn(&instance0013{}, "RetirementIntent") {
++				return nil
++			}
++			return m.AddColumn(&instance0013{}, "RetirementIntent")
++		},
++	})
++}
 diff --git a/database/sql/models.go b/database/sql/models.go
 index 6591680..8f8ce86 100644
 --- a/database/sql/models.go
