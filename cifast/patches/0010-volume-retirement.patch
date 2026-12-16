@@ -1,0 +1,480 @@
+diff --git a/config/external.go b/config/external.go
+index 6b9d1c4..6274d34 100644
+--- a/config/external.go
++++ b/config/external.go
+@@ -30,6 +30,9 @@ import (
+ // whatever programming language you wish, while still remaining compatible
+ // with garm.
+ type External struct {
++	// RetirementProtocol enables a generation-bound handshake with a compatible v0.1.0 provider.
++	RetirementProtocol bool `toml:"retirement_protocol" json:"retirement-protocol,omitempty"`
++
+ 	// InterfaceVersion is the version of the interface that the external
+ 	// provider implements. This is used to ensure compatibility between
+ 	// the external provider and garm.
+diff --git a/database/sql/instances.go b/database/sql/instances.go
+index 54f4b09..67f3dfa 100644
+--- a/database/sql/instances.go
++++ b/database/sql/instances.go
+@@ -446,6 +446,23 @@ func (s *sqlDatabase) updateInstance(ctx context.Context, instanceName string, p
+ 			}
+ 		}
+ 
++		if instance.RetirementIntent != "" && param.Status != "" && param.Status != commonParams.InstanceDeleting && param.Status != commonParams.InstancePendingDelete && param.Status != commonParams.InstanceDeleted && param.Status != commonParams.InstanceError {
++			return fmt.Errorf("retiring instance cannot be reused or force removed")
++		}
++		if param.RetirementID != "" || param.RetirementIntent != "" {
++			if instance.ID.String() != param.RetirementID || instance.RetirementIntent != "" || len(param.RetirementIntent) == 0 || len(param.RetirementIntent) > 160 || !retirable(instance) {
++				return fmt.Errorf("retirement generation or state changed")
++			}
++			result := tx.Model(&Instance{}).Where("id = ? AND status = ? AND (retirement_intent IS NULL OR retirement_intent = '')", instance.ID, instance.Status).UpdateColumn("retirement_intent", param.RetirementIntent)
++			if result.Error != nil {
++				return result.Error
++			}
++			if result.RowsAffected != 1 {
++				return fmt.Errorf("retirement was already claimed")
++			}
++			return nil
++		}
++
+ 		previousStatus, previousRunnerStatus := instance.Status, instance.RunnerStatus
+ 		// Apply updates
+ 		if err := s.applyInstanceUpdates(&instance, param); err != nil {
+@@ -588,3 +605,13 @@ func (s *sqlDatabase) PoolInstanceCount(ctx context.Context, poolID string) (int
+ 	}
+ 	return cnt, nil
+ }
++
++// A failed creation has no registered agent. Ordinary teardown is claimed
++// only after the manager has entered deleting.
++func retirable(row Instance) bool {
++	if row.RunnerStatus == params.RunnerActive {
++		return false
++	}
++	return row.Status == commonParams.InstanceDeleting ||
++		(row.Status == commonParams.InstanceCreating && row.AgentID == 0)
++}
+diff --git a/database/sql/migrations/0013_retirement_intent.go b/database/sql/migrations/0013_retirement_intent.go
+new file mode 100644
+index 0000000..a801b02
+--- /dev/null
++++ b/database/sql/migrations/0013_retirement_intent.go
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: Apache-2.0
++package migrations
++
++import (
++	"github.com/go-gormigrate/gormigrate/v2"
++	"gorm.io/gorm"
++)
++
++// Existing instances have no retirement claim. Keep the column nullable so
++// upgrading a populated database needs no backfill or replacement table.
++type instance0013 struct {
++	RetirementIntent string
++}
++
++func (instance0013) TableName() string { return "instances" }
++
++func init() {
++	Register(&gormigrate.Migration{
++		ID: "0013_retirement_intent",
++		Migrate: func(tx *gorm.DB) error {
++			m := tx.Migrator()
++			if m.HasColumn(&instance0013{}, "RetirementIntent") {
++				return nil
++			}
++			return m.AddColumn(&instance0013{}, "RetirementIntent")
++		},
++	})
++}
+diff --git a/database/sql/models.go b/database/sql/models.go
+index 6591680..8f8ce86 100644
+--- a/database/sql/models.go
++++ b/database/sql/models.go
+@@ -471,6 +471,7 @@ type Instance struct {
+ 	Heartbeat         time.Time
+ 	CallbackURL       string
+ 	MetadataURL       string
++	RetirementIntent  string
+ 	ProviderFault     []byte
+ 	CreateAttempt     int
+ 	TokenFetched      bool
+diff --git a/database/sql/retirement_test.go b/database/sql/retirement_test.go
+new file mode 100644
+index 0000000..16faeb9
+--- /dev/null
++++ b/database/sql/retirement_test.go
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: Apache-2.0
++package sql
++
++import (
++	"github.com/cloudbase/garm/params"
++)
++
++// The running/active and deleting/terminated pairs were captured in a
++// single scale set census. Reuse the suite's database-generated IDs.
++// The token is the SHA-256 of a separate stopped-volume receipt.
++func (s *InstancesTestSuite) TestRetirementClaim() {
++	ctx := s.adminCtx
++	row, other := s.Fixtures.Instances[0], s.Fixtures.Instances[1]
++	claim := params.UpdateInstanceParams{RetirementID: row.ID, RetirementIntent: "0610172e05f10c1b583463d69fe649c6460ecb434b1d4482f36d58382199bd03"}
++	_, err := s.Store.ForceUpdateInstance(ctx, row.Name, params.UpdateInstanceParams{Status: "running", RunnerStatus: "active"})
++	s.Require().NoError(err)
++	_, err = s.Store.ForceUpdateInstance(ctx, row.Name, claim)
++	s.Require().Error(err)
++	_, err = s.Store.ForceUpdateInstance(ctx, row.Name, params.UpdateInstanceParams{Status: "deleting", RunnerStatus: "terminated"})
++	s.Require().NoError(err)
++	stale := claim
++	stale.RetirementID = other.ID
++	_, err = s.Store.ForceUpdateInstance(ctx, row.Name, stale)
++	s.Require().Error(err)
++	_, err = s.Store.ForceUpdateInstance(ctx, row.Name, claim)
++	s.Require().NoError(err)
++	_, err = s.Store.ForceUpdateInstance(ctx, row.Name, claim)
++	s.Require().Error(err)
++	_, err = s.Store.ForceUpdateInstance(ctx, row.Name, params.UpdateInstanceParams{Status: "running"})
++	s.Require().Error(err)
++	saved, err := s.Store.GetInstance(ctx, row.Name)
++	s.Require().NoError(err)
++	s.Require().Equal(claim.RetirementIntent, saved.RetirementIntent)
++}
+diff --git a/database/sql/util.go b/database/sql/util.go
+index 20f0bf6..9152d6f 100644
+--- a/database/sql/util.go
++++ b/database/sql/util.go
+@@ -55,6 +55,7 @@ func (s *sqlDatabase) sqlToParamsInstance(instance Instance) (params.Instance, e
+ 		}
+ 	}
+ 	ret := params.Instance{
++		RetirementIntent:  instance.RetirementIntent,
+ 		ID:                instance.ID.String(),
+ 		ProviderID:        id,
+ 		AgentID:           instance.AgentID,
+diff --git a/params/params.go b/params/params.go
+index 11babed..7062002 100644
+--- a/params/params.go
++++ b/params/params.go
+@@ -398,7 +398,8 @@ type Instance struct {
+ 	// responsible for managing the lifecycle of the runner.
+ 	//
+ 	// swagger:strfmt byte
+-	ProviderFault []byte `json:"provider_fault,omitempty"`
++	ProviderFault    []byte `json:"provider_fault,omitempty"`
++	RetirementIntent string `json:"-"`
+ 
+ 	// StatusMessages is a list of status messages sent back by the runner as it sets itself
+ 	// up.
+diff --git a/params/requests.go b/params/requests.go
+index 6a56542..c8bc475 100644
+--- a/params/requests.go
++++ b/params/requests.go
+@@ -293,7 +293,9 @@ func (p *CreatePoolParams) Validate() error {
+ }
+ 
+ type UpdateInstanceParams struct {
+-	ProviderID string `json:"provider_id,omitempty"`
++	RetirementID     string `json:"-"`
++	RetirementIntent string `json:"-"`
++	ProviderID       string `json:"provider_id,omitempty"`
+ 	// OSName is the name of the OS. Eg: ubuntu, centos, etc.
+ 	OSName string `json:"os_name,omitempty"`
+ 	// OSVersion is the version of the operating system.
+diff --git a/runner/common/params.go b/runner/common/params.go
+index fa93ded..e101b58 100644
+--- a/runner/common/params.go
++++ b/runner/common/params.go
+@@ -54,6 +54,7 @@ type StartParams struct {
+ 
+ // Struct for the base provider parameters.
+ type ProviderBaseParams struct {
++	Retirement     *Retirement `json:"-"`
+ 	PoolInfo       params.Pool
+ 	ControllerInfo params.ControllerInfo
+ 	// EntityType and EntityID identify the forge entity (repository,
+diff --git a/runner/common/retirement.go b/runner/common/retirement.go
+new file mode 100644
+index 0000000..4977ddf
+--- /dev/null
++++ b/runner/common/retirement.go
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: Apache-2.0
++package common
++
++import "context"
++
++// Retirement scopes one provider exchange to an existing instance row.
++// Claim must commit before the child can be authorized. Load is never cached.
++type Retirement struct {
++	ID, Pool, Reason string
++	Load             func(context.Context) (string, error)
++	Claim            func(context.Context, string) error
++}
+diff --git a/runner/providers/v0.1.0/external.go b/runner/providers/v0.1.0/external.go
+index 637dcc6..c0d7325 100644
+--- a/runner/providers/v0.1.0/external.go
++++ b/runner/providers/v0.1.0/external.go
+@@ -187,6 +187,12 @@ func (e *external) CreateInstance(ctx context.Context, bootstrapParams commonPar
+ 	}
+ 	asEnv = append(asEnv, e.environmentVariables...)
+ 
++	if e.RetirementEnabled() && base.ScaleSetID != 0 {
++		if base.Retirement == nil || base.Retirement.ID == "" {
++			return commonParams.ProviderInstance{}, fmt.Errorf("missing creation generation")
++		}
++		asEnv = append(asEnv, "GARM_INSTANCE_GENERATION="+base.Retirement.ID)
++	}
+ 	asJs, err := json.Marshal(bootstrapParams)
+ 	if err != nil {
+ 		return commonParams.ProviderInstance{}, fmt.Errorf("error serializing bootstrap params: %w", err)
+@@ -232,6 +238,13 @@ func (e *external) DeleteInstance(ctx context.Context, instance string, deleteIn
+ 	asEnv = append(asEnv, e.environmentVariables...)
+ 
+ 	e.recordOp("DeleteInstance", base)
++	if e.RetirementEnabled() && base.ScaleSetID != 0 {
++		if err := e.retire(ctx, base.Retirement, asEnv); err != nil {
++			e.recordOpFailure("DeleteInstance", base)
++			return garmErrors.NewProviderError("retiring instance: %s", err)
++		}
++		return nil
++	}
+ 	_, err := e.execWithTimeout(ctx, "DeleteInstance", base, nil, asEnv)
+ 	if err != nil {
+ 		var exitErr *exec.ExitError
+diff --git a/runner/providers/v0.1.0/retirement.go b/runner/providers/v0.1.0/retirement.go
+new file mode 100644
+index 0000000..5472f4c
+--- /dev/null
++++ b/runner/providers/v0.1.0/retirement.go
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: Apache-2.0
++package v010
++
++import (
++	"bufio"
++	"context"
++	"fmt"
++	"io"
++	"os/exec"
++	"regexp"
++	"strings"
++	"time"
++
++	"github.com/cloudbase/garm/runner/common"
++)
++
++func (e *external) RetirementEnabled() bool { return e.cfg.External.RetirementProtocol }
++
++// A single, bounded exchange over the existing child's pipes. No child
++// receives database access. A lost acknowledgement leaves a spent claim.
++var intentToken = regexp.MustCompile(`^[a-zA-Z0-9._:-]{1,160}$`)
++
++func exchange(ctx context.Context, r *common.Retirement, prior string, src io.Reader, dst io.Writer) error {
++	reader := bufio.NewReaderSize(src, 256)
++	line, err := reader.ReadSlice('\n')
++	if err != nil {
++		return fmt.Errorf("missing retirement reply: %w", err)
++	}
++	if string(line) == "done\n" {
++		return nil
++	}
++	intent, ok := strings.CutPrefix(strings.TrimSuffix(string(line), "\n"), "prepare ")
++	if !ok || !intentToken.MatchString(intent) || prior != "" {
++		return fmt.Errorf("unexpected retirement proposal")
++	}
++	if err := r.Claim(ctx, intent); err != nil {
++		return fmt.Errorf("persisting retirement: %w", err)
++	}
++	if _, err = fmt.Fprintf(dst, "commit %s\n", intent); err != nil {
++		return err
++	}
++	line, err = reader.ReadSlice('\n')
++	if err != nil || string(line) != "done\n" {
++		return fmt.Errorf("retirement incomplete")
++	}
++	return nil
++}
++
++func (e *external) retire(ctx context.Context, r *common.Retirement, env []string) error {
++	if r == nil || r.ID == "" || r.Pool == "" {
++		return fmt.Errorf("missing retirement scope")
++	}
++	timeout := e.cfg.External.ExecTimeout()
++	if timeout <= 0 || timeout > 5*time.Minute {
++		timeout = 5 * time.Minute
++	}
++	ctx, cancel := context.WithTimeout(ctx, timeout)
++	defer cancel()
++	prior, err := r.Load(ctx)
++	if err != nil {
++		return err
++	}
++	if prior != "" && !intentToken.MatchString(prior) {
++		return fmt.Errorf("invalid stored retirement")
++	}
++	cmd := exec.CommandContext(ctx, e.execPath)
++	cmd.Env = append(env, "GARM_RETIREMENT_PROTOCOL=1", "GARM_INSTANCE_GENERATION="+r.ID, "GARM_POOL_ID="+r.Pool, "GARM_RETIREMENT_REASON="+r.Reason, "GARM_RETIREMENT_INTENT="+prior)
++	in, err := cmd.StdinPipe()
++	if err != nil {
++		return err
++	}
++	defer in.Close()
++	out, err := cmd.StdoutPipe()
++	if err != nil {
++		return err
++	}
++	defer out.Close()
++	if err = cmd.Start(); err != nil {
++		return err
++	}
++	// An inherited pipe in a grandchild must not defeat the exec deadline.
++	stop := context.AfterFunc(ctx, func() { _ = out.Close() })
++	defer stop()
++	if err = exchange(ctx, r, prior, out, in); err != nil {
++		cancel()
++		_ = cmd.Wait()
++		return err
++	}
++	_ = in.Close()
++	return cmd.Wait()
++}
+diff --git a/runner/providers/v0.1.0/retirement_test.go b/runner/providers/v0.1.0/retirement_test.go
+new file mode 100644
+index 0000000..a8af832
+--- /dev/null
++++ b/runner/providers/v0.1.0/retirement_test.go
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: Apache-2.0
++package v010
++
++import (
++	"context"
++	"errors"
++	"github.com/cloudbase/garm/runner/common"
++	"strings"
++	"testing"
++)
++
++// The opaque token is the digest of a completed, isolated storage replay.
++// No guest, host or volume identifiers are published.
++func TestRetirementExchange(t *testing.T) {
++	const token = "0610172e05f10c1b583463d69fe649c6460ecb434b1d4482f36d58382199bd03"
++	const proposal = "prepare " + token + "\n"
++	var output strings.Builder
++	claims := 0
++	r := &common.Retirement{Claim: func(_ context.Context, s string) error {
++		if s != token || output.Len() != 0 {
++			t.Fatal("commit issued before persistence")
++		}
++		claims++
++		return nil
++	}}
++	run := func(prior, lines string) error {
++		output.Reset()
++		return exchange(context.Background(), r, prior, strings.NewReader(lines), &output)
++	}
++	if err := run("", proposal+"done\n"); err != nil || output.String() != "commit "+token+"\n" || claims != 1 {
++		t.Fatal("first claim failed", err)
++	}
++	if run(token, proposal+"done\n") == nil || output.Len() != 0 || claims != 1 {
++		t.Fatal("duplicate claim")
++	}
++	if run(token, "done\n") != nil || output.Len() != 0 || claims != 1 {
++		t.Fatal("delete-only retry failed")
++	}
++	if run("", proposal) == nil || claims != 2 {
++		t.Fatal("lost completion reported as success")
++	}
++	r.Claim = func(context.Context, string) error { return errors.New("write refused") }
++	if run("", proposal) == nil || output.Len() != 0 {
++		t.Fatal("failed claim was granted")
++	}
++	if run("", strings.Repeat(token, 5)) == nil || output.Len() != 0 {
++		t.Fatal("unbounded input")
++	}
++}
+diff --git a/workers/provider/instance_manager.go b/workers/provider/instance_manager.go
+index 04ef72f..afe007c 100644
+--- a/workers/provider/instance_manager.go
++++ b/workers/provider/instance_manager.go
+@@ -269,6 +269,7 @@ func (i *instanceManager) handleCreateInstanceInProvider(instance params.Instanc
+ 		return fmt.Errorf("getting provider base params: %w", err)
+ 	}
+ 
++	baseParams.Retirement = i.retirement(instance, "failed-create")
+ 	defer func() {
+ 		if instanceIDToDelete != "" {
+ 			deleteInstanceParams := common.DeleteInstanceParams{
+@@ -359,6 +360,7 @@ func (i *instanceManager) handleDeleteInstanceInProvider(instance params.Instanc
+ 		return fmt.Errorf("getting provider base params: %w", err)
+ 	}
+ 
++	baseParams.Retirement = i.retirement(instance, "delete")
+ 	slog.DebugContext(
+ 		i.ctx, "calling delete instance on provider",
+ 		"runner_name", instance.Name,
+@@ -462,6 +464,10 @@ func (i *instanceManager) consolidateState() error {
+ 		// at deleting with no further event to move it. Providers report a
+ 		// missing instance as success, so re-driving the delete is safe.
+ 		forced := instance.Status == commonParams.InstancePendingForceDelete
++		if provider, ok := i.provider.(interface{ RetirementEnabled() bool }); ok && provider.RetirementEnabled() {
++			// Keep the row charged until the volume is confirmed gone.
++			forced = false
++		}
+ 		if !forced {
+ 			// invoke backoff sleep. We only do this for non forced removals,
+ 			// as force delete will always return, regardless of whether or not
+diff --git a/workers/provider/retirement.go b/workers/provider/retirement.go
+new file mode 100644
+index 0000000..378d0fe
+--- /dev/null
++++ b/workers/provider/retirement.go
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: Apache-2.0
++package provider
++
++import (
++	"context"
++	"fmt"
++
++	commonParams "github.com/cloudbase/garm-provider-common/params"
++	"github.com/cloudbase/garm/params"
++	"github.com/cloudbase/garm/runner/common"
++)
++
++func (i *instanceManager) retirement(row params.Instance, reason string) *common.Retirement {
++	p, ok := i.helper.(*Provider)
++	if !ok || row.ID == "" {
++		return nil
++	}
++	return &common.Retirement{
++		ID: row.ID, Pool: i.pseudoPoolID(), Reason: reason,
++		Load: func(ctx context.Context) (string, error) {
++			ctx, cancel := context.WithTimeout(ctx, dbCallTimeout)
++			defer cancel()
++			live, err := p.store.GetInstance(ctx, row.Name)
++			if err != nil {
++				return "", err
++			}
++			if live.ID != row.ID || live.ScaleSetID != row.ScaleSetID || live.RunnerStatus == params.RunnerActive ||
++				(reason == "delete" && live.Status != commonParams.InstanceDeleting) ||
++				(reason == "failed-create" && (live.Status != commonParams.InstanceCreating || live.AgentID != 0)) {
++				return "", fmt.Errorf("instance changed before retirement")
++			}
++			return live.RetirementIntent, nil
++		},
++		Claim: func(ctx context.Context, intent string) error {
++			ctx, cancel := context.WithTimeout(ctx, dbCallTimeout)
++			defer cancel()
++			live, err := p.store.ForceUpdateInstance(ctx, row.Name, params.UpdateInstanceParams{RetirementID: row.ID, RetirementIntent: intent})
++			if err != nil {
++				return err
++			}
++			if live.ID != row.ID || live.RetirementIntent != intent {
++				return fmt.Errorf("unconfirmed retirement claim")
++			}
++			return nil
++		},
++	}
++}
