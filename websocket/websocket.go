@@ -43,12 +43,18 @@ type Hub struct {
 
 	mux     sync.Mutex
 	running bool
+    started bool
 	once    sync.Once
 }
 
 func (h *Hub) run() {
-	defer close(h.closed)
-	defer h.Stop()
+    defer func() {
+        h.mux.Lock()
+        h.running = false
+        h.mux.Unlock()
+        h.Close()
+        close(h.closed)
+    }()
 
 	for {
 		select {
@@ -58,9 +64,12 @@ func (h *Hub) run() {
 			return
 		case message := <-h.broadcast:
 			staleClients := []string{}
+            evicted := []*Client{}
+            h.mux.Lock()
 			for id, client := range h.clients {
 				if client == nil {
 					staleClients = append(staleClients, id)
+                    delete(h.clients, id)
 					continue
 				}
 
@@ -69,22 +78,18 @@ func (h *Hub) run() {
 						"client_id", id,
 						"error", err)
 					staleClients = append(staleClients, id)
+                    evicted = append(evicted, client)
+                    delete(h.clients, id)
 				}
 			}
+            h.mux.Unlock()
 			if len(staleClients) > 0 {
 				slog.WarnContext(h.ctx, "evicting stale websocket clients",
 					"count", len(staleClients),
 					"client_ids", staleClients)
-				h.mux.Lock()
-				for _, id := range staleClients {
-					if client, ok := h.clients[id]; ok {
-						if client != nil {
-							client.Stop()
-						}
-						delete(h.clients, id)
-					}
-				}
-				h.mux.Unlock()
+                for _, client := range evicted {
+                    client.Stop()
+                }
 			}
 		}
 	}
@@ -112,14 +117,16 @@ func (h *Hub) Unregister(client *Client) error {
 		return nil
 	}
 	h.mux.Lock()
-	defer h.mux.Unlock()
 	cli, ok := h.clients[client.ID()]
 	if ok {
-		cli.Stop()
-		slog.DebugContext(h.ctx, "unregistering client", "client_id", cli.ID())
-		delete(h.clients, cli.ID())
+        slog.DebugContext(h.ctx, "unregistering client", "client_id", client.ID())
+        delete(h.clients, client.ID())
 		slog.DebugContext(h.ctx, "current client count", "count", len(h.clients))
 	}
+    h.mux.Unlock()
+    if ok && cli != nil {
+        cli.Stop()
+    }
 	return nil
 }
 
@@ -146,6 +153,7 @@ func (h *Hub) Start() error {
 	}
 
 	h.running = true
+    h.started = true
 
 	go h.run()
 	return nil
@@ -160,21 +168,30 @@ func (h *Hub) Close() error {
 
 func (h *Hub) Stop() error {
 	h.mux.Lock()
-	defer h.mux.Unlock()
-
 	if !h.running {
+        h.mux.Unlock()
 		return nil
 	}
 
 	h.running = false
+    h.mux.Unlock()
+
 	h.Close()
-	return h.Wait()
+    return h.waitClosed()
 }
 
 func (h *Hub) Wait() error {
-	if !h.running {
+    h.mux.Lock()
+    started := h.started
+    h.mux.Unlock()
+
+    if !started {
 		return nil
 	}
+    return h.waitClosed()
+}
+
+func (h *Hub) waitClosed() error {
 	timer := time.NewTimer(60 * time.Second)
 	defer timer.Stop()
 	select {
