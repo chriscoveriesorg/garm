@@ -222,6 +222,10 @@ export class GeneratedGarmApiClient {
     this.providersApi = new ProvidersApi(this.config);
     this.firstRunApi = new FirstRunApi(this.config);
     this.hooksApi = new HooksApi(this.config);
+    this.templatesApi = new TemplatesApi(this.config);
+    this.proxiesApi = new ProxiesApi(this.config);
+    this.objectsApi = new ObjectsApi(this.config);
+    this.toolsApi = new ToolsApi(this.config);
   }
 
   // Authentication
