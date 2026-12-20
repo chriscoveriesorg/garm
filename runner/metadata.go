@@ -903,7 +903,7 @@ func (r *Runner) ShowGARMTools(ctx context.Context, toolsID uint) (params.GARMAg
 		slog.InfoContext(ctx, "selected object is not marked as garm-agent", "object_id", toolsID, "instance", instance.Name)
 		return params.GARMAgentTool{}, runnerErrors.ErrUnauthorized
 	}
-	if osType != string(instance.OSType) {
+	if !SameOSType(commonParams.OSType(osType), instance.OSType) {
 		return params.GARMAgentTool{}, runnerErrors.NewBadRequestError("requested tools OS type (%s) does not match instance OS type (%s)", osType, instance.OSType)
 	}
 	if osArch != string(instance.OSArch) {

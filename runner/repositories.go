@@ -223,7 +223,7 @@ func (r *Runner) findTemplate(ctx context.Context, entity params.ForgeEntity, os
 		}
 		for _, val := range tpls {
 			slog.InfoContext(ctx, "considering template", "name", val.Name, "os_type", val.OSType, "pool_os_type", osType, "forge_type", val.ForgeType, "pool_forge_type", entity.Credentials.ForgeType, "owner", val.Owner)
-			if val.OSType == osType && val.ForgeType == entity.Credentials.ForgeType && val.Owner == params.SystemUser {
+			if SameOSType(val.OSType, osType) && val.ForgeType == entity.Credentials.ForgeType && val.Owner == params.SystemUser {
 				template = val
 				break
 			}
@@ -233,7 +233,7 @@ func (r *Runner) findTemplate(ctx context.Context, entity params.ForgeEntity, os
 		return params.Template{}, runnerErrors.NewBadRequestError("no template ID supplied and no default template can be found")
 	}
 
-	if template.OSType != osType {
+	if !SameOSType(template.OSType, osType) {
 		return params.Template{}, runnerErrors.NewBadRequestError("selected template OS type (%s) and pool OS type (%s) do not match", template.OSType, osType)
 	}
 
