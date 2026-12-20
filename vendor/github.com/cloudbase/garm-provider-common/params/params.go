@@ -30,7 +30,11 @@ type (
 const (
 	Windows OSType = "windows"
 	Linux   OSType = "linux"
+<<<<<<< ours
 	Darwin  OSType = "darwin"
+=======
+	MacOS   OSType = "macos"
+>>>>>>> theirs
 	Unknown OSType = "unknown"
 )
 
@@ -209,8 +213,14 @@ type ProviderInstance struct {
 	// instance.
 	Name string `json:"name,omitempty"`
 
+<<<<<<< ours
 	// OSType is the operating system type. Supported values are Linux,
 	// Windows and Darwin.
+=======
+	// OSType is the operating system type. For now, Linux, Windows
+	// and macOS are
+	// Windows are supported.
+>>>>>>> theirs
 	OSType OSType `json:"os_type,omitempty"`
 
 	// OSName is the name of the OS. Eg: ubuntu, centos, etc.

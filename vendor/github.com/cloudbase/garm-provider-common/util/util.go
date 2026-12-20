@@ -68,6 +68,10 @@ var (
 		"rockylinux": params.Linux,
 		"rocky":      params.Linux,
 		"windows":    params.Windows,
+		"macos":      params.MacOS,
+		"darwin":     params.MacOS,
+		"osx":        params.MacOS,
+		"os x":       params.MacOS,
 	}
 
 	// githubArchMapping maps the CPU architecture names reported by providers
@@ -94,13 +98,18 @@ var (
 	githubOSTypeMap map[string]string = map[string]string{
 		"linux":   "linux",
 		"windows": "win",
+<<<<<<< ours
 		"darwin":  "osx",
+=======
+		"macos":   "osx",
+>>>>>>> theirs
 	}
 
 	//
 	githubOSTag = map[params.OSType]string{
 		params.Linux:   "Linux",
 		params.Windows: "Windows",
+		params.MacOS:   "macOS",
 	}
 )
 
