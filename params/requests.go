@@ -1018,7 +1018,7 @@ func (c *CreateTemplateParams) Validate() error {
 	}
 
 	switch c.OSType {
-	case commonParams.Linux, commonParams.Windows, commonParams.MacOS:
+	case commonParams.Linux, commonParams.Windows, commonParams.Darwin:
 	default:
 		return fmt.Errorf("invalid OS type: %q", c.OSType)
 	}
