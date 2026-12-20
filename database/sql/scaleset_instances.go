@@ -63,9 +63,14 @@ func (s *sqlDatabase) CreateScaleSetInstance(ctx context.Context, scaleSetID uin
 		JitConfiguration:  secret,
 		AgentID:           param.AgentID,
 	}
-	q := s.conn.WithContext(ctx).Omit("ScaleSet").Create(&newInstance)
-	if q.Error != nil {
-		return params.Instance{}, fmt.Errorf("error creating instance: %w", q.Error)
+	err = s.conn.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Omit("ScaleSet").Create(&newInstance).Error; err != nil {
+			return err
+		}
+		return appendRunnerEvent(tx, newInstance, "runner_created")
+	})
+	if err != nil {
+		return params.Instance{}, fmt.Errorf("error creating instance: %w", err)
 	}
 
 	return s.sqlToParamsInstance(newInstance)

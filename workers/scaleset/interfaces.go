@@ -24,6 +24,7 @@ type scaleSetHelper interface {
 	SetLastMessageID(id int64) error
 	SetDesiredRunnerCount(count int) error
 	Owner() string
+	RecordJobEvents(messageID int64, jobs []params.ScaleSetJobMessage) error
 	HandleJobsCompleted(jobs []params.ScaleSetJobMessage) error
 	HandleJobsStarted(jobs []params.ScaleSetJobMessage) error
 	HandleJobsAvailable(jobs []params.ScaleSetJobMessage) error

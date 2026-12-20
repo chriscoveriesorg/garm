@@ -129,6 +129,55 @@ func (_c *Store_AddInstanceEvent_Call) RunAndReturn(run func(context.Context, st
 	return _c
 }
 
+// AppendScaleSetJobEvents provides a mock function with given fields: ctx, set, messageID, jobs
+func (_m *Store) AppendScaleSetJobEvents(ctx context.Context, set params.ScaleSet, messageID int64, jobs []params.ScaleSetJobMessage) error {
+	ret := _m.Called(ctx, set, messageID, jobs)
+
+	if len(ret) == 0 {
+		panic("no return value specified for AppendScaleSetJobEvents")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, params.ScaleSet, int64, []params.ScaleSetJobMessage) error); ok {
+		r0 = rf(ctx, set, messageID, jobs)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// Store_AppendScaleSetJobEvents_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'AppendScaleSetJobEvents'
+type Store_AppendScaleSetJobEvents_Call struct {
+	*mock.Call
+}
+
+// AppendScaleSetJobEvents is a helper method to define mock.On call
+//   - ctx context.Context
+//   - set params.ScaleSet
+//   - messageID int64
+//   - jobs []params.ScaleSetJobMessage
+func (_e *Store_Expecter) AppendScaleSetJobEvents(ctx interface{}, set interface{}, messageID interface{}, jobs interface{}) *Store_AppendScaleSetJobEvents_Call {
+	return &Store_AppendScaleSetJobEvents_Call{Call: _e.mock.On("AppendScaleSetJobEvents", ctx, set, messageID, jobs)}
+}
+
+func (_c *Store_AppendScaleSetJobEvents_Call) Run(run func(ctx context.Context, set params.ScaleSet, messageID int64, jobs []params.ScaleSetJobMessage)) *Store_AppendScaleSetJobEvents_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(params.ScaleSet), args[2].(int64), args[3].([]params.ScaleSetJobMessage))
+	})
+	return _c
+}
+
+func (_c *Store_AppendScaleSetJobEvents_Call) Return(_a0 error) *Store_AppendScaleSetJobEvents_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *Store_AppendScaleSetJobEvents_Call) RunAndReturn(run func(context.Context, params.ScaleSet, int64, []params.ScaleSetJobMessage) error) *Store_AppendScaleSetJobEvents_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // BreakLockJobIsQueued provides a mock function with given fields: ctx, jobID
 func (_m *Store) BreakLockJobIsQueued(ctx context.Context, jobID int64) error {
 	ret := _m.Called(ctx, jobID)

@@ -145,6 +145,7 @@ type JobsStore interface {
 // to scale sets. GARM records these as it sees them on each scale set's
 // message queue. Nothing acts on them.
 type ScaleSetJobsStore interface {
+	AppendScaleSetJobEvents(ctx context.Context, set params.ScaleSet, messageID int64, jobs []params.ScaleSetJobMessage) error
 	CreateOrUpdateScaleSetJob(ctx context.Context, job params.ScaleSetJob) (params.ScaleSetJob, error)
 	ListScaleSetJobs(ctx context.Context, scaleSetID uint) ([]params.ScaleSetJob, error)
 	ListAllScaleSetJobs(ctx context.Context) ([]params.ScaleSetJob, error)

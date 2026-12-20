@@ -366,6 +366,7 @@ func (d *Database) SQLiteBlobDatabaseConfig() (Database, error) {
 		SQLite: SQLite{
 			DBFile:             blobDBFile,
 			BusyTimeoutSeconds: d.SQLite.BusyTimeoutSeconds,
+			blobDatabase:       true,
 		},
 	}
 	return db, nil
@@ -405,6 +406,7 @@ func (d *Database) Validate() error {
 type SQLite struct {
 	DBFile             string `toml:"db_file" json:"db-file"`
 	BusyTimeoutSeconds int    `toml:"busy_timeout_seconds" json:"busy-timeout-seconds"`
+	blobDatabase       bool
 }
 
 func (s *SQLite) Validate() error {
@@ -437,6 +439,11 @@ func (s *SQLite) BlobDBFile() (string, error) {
 
 func (s *SQLite) connectionStringForDBFile(dbFile string) string {
 	connectionString := fmt.Sprintf("%s?_journal_mode=WAL&_foreign_keys=ON&_txlock=immediate&_auto_vacuum=incremental", dbFile)
+	if !s.blobDatabase {
+		// The controller can acknowledge a broker message after its
+		// outbox commit. Sync that commit before returning, even in WAL mode.
+		connectionString += "&_synchronous=FULL"
+	}
 	if s.BusyTimeoutSeconds > 0 {
 		timeout := s.BusyTimeoutSeconds * 1000
 		connectionString = fmt.Sprintf("%s&_busy_timeout=%d", connectionString, timeout)

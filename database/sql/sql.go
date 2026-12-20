@@ -40,6 +40,7 @@ import (
 	"github.com/cloudbase/garm/database/common"
 	"github.com/cloudbase/garm/database/sql/migrations"
 	"github.com/cloudbase/garm/database/watcher"
+	"github.com/cloudbase/garm/internal/fleetevents"
 	"github.com/cloudbase/garm/internal/templates"
 	"github.com/cloudbase/garm/params"
 	"github.com/cloudbase/garm/util/appdefaults"
@@ -455,7 +456,7 @@ func initSchema(tx *gorm.DB) error {
 	); err != nil {
 		return fmt.Errorf("error running auto migrate: %w", err)
 	}
-	return nil
+	return fleetevents.InitSchema(tx)
 }
 
 // migrateDB brings the schema up to date using schemaConn, then seeds default

@@ -62,6 +62,10 @@ func (w *Worker) SetLastMessageID(id int64) error {
 	return nil
 }
 
+func (w *Worker) RecordJobEvents(messageID int64, jobs []params.ScaleSetJobMessage) error {
+	return w.store.AppendScaleSetJobEvents(w.ctx, w.scaleSet, messageID, jobs)
+}
+
 func (w *Worker) recordOrUpdateJob(job params.ScaleSetJobMessage) error {
 	jobParams := job.ToScaleSetJob(w.scaleSet.ID, w.scaleSet.GitHubRunnerGroup)
 

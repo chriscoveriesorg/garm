@@ -175,6 +175,12 @@ func (l *scaleSetListener) handleSessionMessage(msg params.RunnerScaleSetMessage
 	if err != nil {
 		slog.ErrorContext(l.ctx, "getting jobs from body", "error", err)
 	}
+	// A nil batch represents a decode gap. Record the gap before continuing
+	// the ordinary acknowledgement path so a bad body cannot pin the cursor.
+	if err := l.scaleSetHelper.RecordJobEvents(msg.MessageID, body); err != nil {
+		slog.ErrorContext(l.ctx, "persisting scale set job events", "error", err)
+		return
+	}
 
 	var completedJobs []params.ScaleSetJobMessage
 	var availableJobs []params.ScaleSetJobMessage

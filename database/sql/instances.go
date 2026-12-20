@@ -101,7 +101,7 @@ func (s *sqlDatabase) CreateInstance(ctx context.Context, poolID string, param p
 		if q.Error != nil {
 			return fmt.Errorf("error creating instance: %w", q.Error)
 		}
-		return nil
+		return appendRunnerEvent(tx, newInstance, "runner_created")
 	})
 	if err != nil {
 		return params.Instance{}, fmt.Errorf("error creating instance: %w", err)
@@ -207,16 +207,11 @@ func (s *sqlDatabase) DeleteInstance(ctx context.Context, poolID string, instanc
 		}
 	}()
 
-	if q := s.conn.WithContext(ctx).Unscoped().Delete(&instance); q.Error != nil {
-		if errors.Is(q.Error, gorm.ErrRecordNotFound) {
-			return nil
-		}
-		return fmt.Errorf("error deleting instance: %w", q.Error)
-	}
-	return nil
+	err = s.deleteInstanceAndRecord(ctx, instance)
+	return err
 }
 
-func (s *sqlDatabase) DeleteInstanceByName(ctx context.Context, instanceName string) error {
+func (s *sqlDatabase) DeleteInstanceByName(ctx context.Context, instanceName string) (err error) {
 	instance, err := s.getInstance(ctx, s.conn, instanceName, "Pool", "ScaleSet")
 	if err != nil {
 		if errors.Is(err, runnerErrors.ErrNotFound) {
@@ -249,13 +244,33 @@ func (s *sqlDatabase) DeleteInstanceByName(ctx context.Context, instanceName str
 		}
 	}()
 
-	if q := s.conn.WithContext(ctx).Unscoped().Delete(&instance); q.Error != nil {
-		if errors.Is(q.Error, gorm.ErrRecordNotFound) {
+	err = s.deleteInstanceAndRecord(ctx, instance)
+	return err
+}
+
+func (s *sqlDatabase) deleteInstanceAndRecord(ctx context.Context, instance Instance) error {
+	var deleteErr error
+	err := s.conn.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		deleted := tx.Unscoped().Delete(&instance)
+		deleteErr = deleted.Error
+		if deleted.Error != nil {
+			return fmt.Errorf("error deleting instance: %w", deleted.Error)
+		}
+		if deleted.RowsAffected == 0 {
 			return nil
 		}
-		return fmt.Errorf("error deleting instance: %w", q.Error)
+		// Deletion can race with a status update after the row was read.
+		// The committed deletion still identifies the same instance.
+		instance.Status = ""
+		instance.RunnerStatus = ""
+		return appendRunnerEvent(tx, instance, "runner_deleted")
+	})
+	// Preserve idempotent deletion after rolling back. Only the native
+	// DELETE can signal absence. An outbox error must reach the caller.
+	if errors.Is(deleteErr, gorm.ErrRecordNotFound) {
+		return nil
 	}
-	return nil
+	return err
 }
 
 func (s *sqlDatabase) AddInstanceEvent(ctx context.Context, instanceName string, event params.EventType, eventLevel params.EventLevel, statusMessage string) error {
@@ -431,6 +446,7 @@ func (s *sqlDatabase) updateInstance(ctx context.Context, instanceName string, p
 			}
 		}
 
+		previousStatus, previousRunnerStatus := instance.Status, instance.RunnerStatus
 		// Apply updates
 		if err := s.applyInstanceUpdates(&instance, param); err != nil {
 			return err
@@ -455,6 +471,9 @@ func (s *sqlDatabase) updateInstance(ctx context.Context, instanceName string, p
 			if err := tx.Model(&instance).Association("Addresses").Replace(addrs); err != nil {
 				return fmt.Errorf("error updating addresses: %w", err)
 			}
+		}
+		if rowsAffected != 0 && (instance.Status != previousStatus || instance.RunnerStatus != previousRunnerStatus) {
+			return appendRunnerEvent(tx, instance, "runner_updated")
 		}
 		return nil
 	})

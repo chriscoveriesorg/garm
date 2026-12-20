@@ -1,0 +1,26 @@
+[
+  {
+    "jobId": "748d8b01-63e5-5ca3-abe6-4c89954cdde6",
+    "messageType": "JobAssigned",
+    "requestLabels": [
+      "self-hosted",
+      "bosn",
+      "rust"
+    ],
+    "scaleSetAssignTime": "2026-12-02T17:36:41.043Z"
+  },
+  {
+    "jobId": "748d8b01-63e5-5ca3-abe6-4c89954cdde6",
+    "messageType": "JobStarted",
+    "runnerAssignTime": "2026-12-02T17:37:27.318Z",
+    "scaleSetAssignTime": "2026-12-02T17:36:41.043Z"
+  },
+  {
+    "finishTime": "2026-12-02T17:51:14.976Z",
+    "jobId": "748d8b01-63e5-5ca3-abe6-4c89954cdde6",
+    "messageType": "JobCompleted",
+    "result": "succeeded",
+    "runnerAssignTime": "2026-12-02T17:37:27.318Z",
+    "scaleSetAssignTime": "2026-12-02T17:36:41.043Z"
+  }
+]
