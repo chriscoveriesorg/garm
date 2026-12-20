@@ -18,10 +18,6 @@ import (
 	"testing"
 
 	commonParams "github.com/cloudbase/garm-provider-common/params"
-<<<<<<< ours
-=======
-
->>>>>>> theirs
 	"github.com/cloudbase/garm/params"
 )
 
