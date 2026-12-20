@@ -54,9 +54,9 @@ func IsSupportedOSType(osType params.OSType) bool {
 // SameOSType reports whether two OS type values name the same operating
 // system. A newer garm-provider-common renamed the macOS constant from MacOS
 // ("macos") to Darwin ("darwin"). Rows written before the rename still store
-// "macos" (a live MacDad scale set does), so the two spellings must compare
-// equal everywhere an OS type is matched or validated. There is deliberately
-// no data migration: renaming stored rows would be a one-way change.
+// "macos" (live scale sets do), so the two spellings must compare equal
+// everywhere an OS type is matched or validated. There is deliberately no
+// data migration: renaming stored rows would be a one-way change.
 func SameOSType(a, b params.OSType) bool {
 	return canonicalOSType(a) == canonicalOSType(b)
 }

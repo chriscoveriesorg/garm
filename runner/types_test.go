@@ -16,8 +16,8 @@ func TestSupportedOSTypeIncludesDarwin(t *testing.T) {
 
 // A newer garm-provider-common renamed the macOS constant from MacOS
 // ("macos") to Darwin ("darwin"). Rows written before the rename still store
-// "macos" - a live MacDad scale set does - so both spellings must compare
-// equal wherever an OS type is matched or validated, with no data migration.
+// "macos" - live scale sets do - so both spellings must compare equal
+// wherever an OS type is matched or validated, with no data migration.
 func TestSameOSTypeKeepsStoredMacosMatching(t *testing.T) {
 	const storedMacos params.OSType = "macos"
 	require.True(t, SameOSType(storedMacos, params.Darwin))
