@@ -222,6 +222,44 @@ While GARM supports TLS natively, using a reverse proxy (e.g. nginx) for TLS ter
 | -------- | --------- | ------------- |
 | `enable` | `true` | Enable the Web UI at `/ui/` |
 
+## [[capacity_tier]]
+
+Optional, and empty by default. Each `[[capacity_tier]]` section orders the scale sets of one label class into overflow tiers. Without any section GARM behaves exactly as before: every scale set listener advertises its scale set's `max_runners` as `X-ScaleSetMaxCapacity` on every long poll.
+
+When classes are configured, a scale set whose labels exactly match a class's `labels` and which is listed in a later tier advertises only the number of jobs it is currently running as long as an earlier tier of the same class still has a free place - is enabled, answering its long poll within two poll cycles, and holding fewer assigned jobs than its maximum. Once every earlier tier is full, closed or not answering, the set advertises its full `max_runners`. The advertised number only gates new assignments; jobs already assigned to a set always run there. `max_runners` in the database is never read or written by this logic beyond what it is today.
+
+The classification is by the labels a job asks for, never by scale set names in code: tier placement is configured per scale set name, but which class a set belongs to is decided by its labels alone. Scale sets that match no class, or that a class does not list in any tier, fail open and always advertise their full `max_runners`.
+
+Deadlock escape: if any enabled, answering set in a class has a job assigned without a runner taking it for more than `no_taker_seconds` (default 60), every tier of that class advertises its full `max_runners` until the job starts.
+
+```toml
+[[capacity_tier]]
+name = "large"
+labels = ["self-hosted", "Linux", "X64", "own-ci", "ci-cd", "compile", "rust"]
+tiers = [
+  ["fast-org"],
+  ["second-org"],
+  ["spare-a-org", "spare-b-org"],
+  ["overflow-org"],
+]
+# no_taker_seconds = 60
+
+[[capacity_tier]]
+name = "small"
+labels = ["small-job"]
+tiers = [
+  ["fast-small"],
+  ["second-small"],
+]
+```
+
+| Option | Default | Description |
+| -------- | --------- | ------------- |
+| `name` | (required) | Documentation name of the class; matching is by `labels` only |
+| `labels` | (required) | Exact label signature of the class's scale sets (their tags, without the system name label) |
+| `tiers` | (required) | Scale set names tier by tier, earliest first; every set in one tier is equivalent |
+| `no_taker_seconds` | `60` | How long an assigned job may stay untaken before every tier opens |
+
 ## Available providers
 
 | Provider | Repository |

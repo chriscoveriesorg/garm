@@ -33,7 +33,7 @@ var closed = make(chan struct{})
 
 func init() { close(closed) }
 
-func newListener(ctx context.Context, scaleSetHelper scaleSetHelper) *scaleSetListener {
+func newListener(ctx context.Context, scaleSetHelper scaleSetHelper, tierOracle *TierOracle) *scaleSetListener {
 	ctx = garmUtil.WithSlogContext(
 		ctx,
 		slog.Any("sub_worker", "scaleset-listener"),
@@ -42,7 +42,20 @@ func newListener(ctx context.Context, scaleSetHelper scaleSetHelper) *scaleSetLi
 		ctx:            ctx,
 		scaleSetHelper: scaleSetHelper,
 		lastMessageID:  scaleSetHelper.GetScaleSet().LastMessageID,
+		tierOracle:     tierOracle,
 	}
+}
+
+// tagLabels returns the label signature by which jobs reach this scale set:
+// its tags, without the system label carrying the set's own name. Tier
+// classes group sets by exactly this signature, so two overflow tiers for
+// the same jobs share it whatever their names are.
+func tagLabels(scaleSet params.ScaleSet) []string {
+	labels := make([]string, 0, len(scaleSet.Tags))
+	for _, tag := range scaleSet.Tags {
+		labels = append(labels, tag.Name)
+	}
+	return labels
 }
 
 type scaleSetListener struct {
@@ -59,6 +72,7 @@ type scaleSetListener struct {
 
 	scaleSetHelper scaleSetHelper
 	messageSession *scalesets.MessageSession
+	tierOracle     *TierOracle
 
 	mux        sync.Mutex
 	running    atomic.Bool
@@ -270,12 +284,19 @@ func (l *scaleSetListener) loop() {
 			slog.DebugContext(l.ctx, "scaleset worker has stopped")
 			return
 		default:
-			slog.DebugContext(l.ctx, "getting message", "last_message_id", l.lastMessageID, "max_runners", l.scaleSetHelper.GetScaleSet().MaxRunners)
+			scaleSet := l.scaleSetHelper.GetScaleSet()
+			maxRunners := scaleSet.MaxRunners
+			advertised := maxRunners
+			labels := tagLabels(scaleSet)
+			if l.tierOracle != nil {
+				advertised = l.tierOracle.AdvertisedCapacity(scaleSet.Name, labels, maxRunners)
+			}
+			slog.DebugContext(l.ctx, "getting message", "last_message_id", l.lastMessageID, "max_runners", maxRunners, "advertised_capacity", advertised)
 			// Each poll attempt is bounded by the long poll client's own
 			// timeout, sized for the broker's ~50s hold; the context only
 			// needs to carry cancellation.
 			msg, err := l.messageSession.GetMessage(
-				l.listenerCtx, l.lastMessageID, l.scaleSetHelper.GetScaleSet().MaxRunners)
+				l.listenerCtx, l.lastMessageID, advertised)
 			if err != nil {
 				if errors.Is(err, runnerErrors.ErrUnauthorized) {
 					if retryAfterUnauthorized {
@@ -302,6 +323,15 @@ func (l *scaleSetListener) loop() {
 			// Empty polls also prove the listener is alive; the broker holds
 			// the long poll for ~50s before returning a nil message.
 			metrics.ScaleSetListenerLastSuccess.WithLabelValues(l.scaleSetIDLabel()).SetToCurrentTime()
+			if l.tierOracle != nil {
+				assigned, running, hasStats := 0, 0, false
+				if !msg.IsNil() && msg.Statistics != nil {
+					assigned = msg.Statistics.TotalAssignedJobs
+					running = msg.Statistics.TotalRunningJobs
+					hasStats = true
+				}
+				l.tierOracle.Report(scaleSet.Name, labels, scaleSet.Enabled, maxRunners, assigned, running, hasStats)
+			}
 			if !msg.IsNil() {
 				// Longpoll returns after 50 seconds. If no message arrives during that interval
 				// we get a nil message. We can simply ignore it and continue.

@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/cloudbase/garm/cache"
+	"github.com/cloudbase/garm/config"
 	dbCommon "github.com/cloudbase/garm/database/common"
 	"github.com/cloudbase/garm/database/watcher"
 	"github.com/cloudbase/garm/params"
@@ -33,7 +34,7 @@ import (
 
 const scaleSetRetryLoopInterval = 5 * time.Second
 
-func NewController(ctx context.Context, store dbCommon.Store, entity params.ForgeEntity, providers map[string]common.Provider) (*Controller, error) {
+func NewController(ctx context.Context, store dbCommon.Store, entity params.ForgeEntity, providers map[string]common.Provider, capacityTiers []config.CapacityTier) (*Controller, error) {
 	consumerID := fmt.Sprintf("scaleset-controller-%s", entity.ID)
 
 	ctx = garmUtil.WithSlogContext(
@@ -50,6 +51,7 @@ func NewController(ctx context.Context, store dbCommon.Store, entity params.Forg
 		providers:  providers,
 		store:      store,
 		backoff:    workersCommon.NewBackoff(workersCommon.DefaultBackoffConfig()),
+		tierOracle: NewTierOracle(capacityTiers),
 	}, nil
 }
 
@@ -97,6 +99,11 @@ type Controller struct {
 	store     dbCommon.Store
 	providers map[string]common.Provider
 	backoff   *workersCommon.Backoff
+
+	// tierOracle is shared by every scale set listener of this entity; nil
+	// when no capacity_tier is configured, which keeps the advertised
+	// capacity exactly what it is today.
+	tierOracle *TierOracle
 
 	eventQueue *workersCommon.UnboundedChan[dbCommon.ChangePayload]
 
