@@ -33,7 +33,7 @@ import (
 
 const scaleSetRetryLoopInterval = 5 * time.Second
 
-func NewController(ctx context.Context, store dbCommon.Store, entity params.ForgeEntity, providers map[string]common.Provider, tierOracle *TierOracle) (*Controller, error) {
+func NewController(ctx context.Context, store dbCommon.Store, entity params.ForgeEntity, providers map[string]common.Provider) (*Controller, error) {
 	consumerID := fmt.Sprintf("scaleset-controller-%s", entity.ID)
 
 	ctx = garmUtil.WithSlogContext(
@@ -50,7 +50,6 @@ func NewController(ctx context.Context, store dbCommon.Store, entity params.Forg
 		providers:  providers,
 		store:      store,
 		backoff:    workersCommon.NewBackoff(workersCommon.DefaultBackoffConfig()),
-		tierOracle: tierOracle,
 	}, nil
 }
 
@@ -99,11 +98,6 @@ type Controller struct {
 	providers map[string]common.Provider
 	backoff   *workersCommon.Backoff
 
-	// tierOracle is shared by every scale set listener of this entity; nil
-	// when no capacity_tier is configured, which keeps the advertised
-	// capacity exactly what it is today.
-	tierOracle *TierOracle
-
 	eventQueue *workersCommon.UnboundedChan[dbCommon.ChangePayload]
 
 	mux     sync.Mutex
@@ -122,19 +116,6 @@ func (c *Controller) loadAllScaleSets() error {
 		if err := c.handleScaleSetCreateOperation(sSet); err != nil {
 			slog.With(slog.Any("error", err)).ErrorContext(c.ctx, "failed to handle scale set create operation")
 			continue
-		}
-	}
-
-	if c.tierOracle != nil {
-		existing := map[string]bool{}
-		for _, sSet := range scaleSets {
-			existing[sSet.Name] = true
-		}
-		for _, name := range c.tierOracle.ConfiguredNames() {
-			if !existing[name] {
-				slog.WarnContext(c.ctx, "capacity_tier lists a scale set that does not exist here",
-					"scale_set_name", name)
-			}
 		}
 	}
 	return nil

@@ -38,7 +38,7 @@ import (
 	workersCommon "github.com/cloudbase/garm/workers/common"
 )
 
-func NewWorker(ctx context.Context, store dbCommon.Store, scaleSet params.ScaleSet, provider common.Provider, tierOracle *TierOracle) (*Worker, error) {
+func NewWorker(ctx context.Context, store dbCommon.Store, scaleSet params.ScaleSet, provider common.Provider) (*Worker, error) {
 	consumerID := fmt.Sprintf("scaleset-worker-%s-%d", scaleSet.Name, scaleSet.ID)
 	controllerInfo, err := store.ControllerInfo(ctx)
 	if err != nil {
@@ -66,7 +66,6 @@ func NewWorker(ctx context.Context, store dbCommon.Store, scaleSet params.ScaleS
 		entity:         entity,
 		runners:        make(map[string]params.Instance),
 		pseudoPoolID:   garmUtil.ScaleSetPseudoPoolID(scalesetEntity.ID, scaleSet.ID),
-		tierOracle:     tierOracle,
 	}, nil
 }
 
@@ -75,12 +74,11 @@ type Worker struct {
 	consumerID     string
 	controllerInfo params.ControllerInfo
 
-	provider   common.Provider
-	store      dbCommon.Store
-	scaleSet   params.ScaleSet
-	entity     params.ForgeEntity
-	tierOracle *TierOracle
-	runners    map[string]params.Instance
+	provider common.Provider
+	store    dbCommon.Store
+	scaleSet params.ScaleSet
+	entity   params.ForgeEntity
+	runners  map[string]params.Instance
 
 	// pseudoPoolID is the stable pool ID reported to providers for this scale
 	// set. It is derived from immutable IDs, so it is computed once.
@@ -366,7 +364,7 @@ func (w *Worker) Start() (err error) {
 	}()
 
 	slog.DebugContext(w.ctx, "creating scale set listener")
-	listener := newListener(w.ctx, w, w.tierOracle)
+	listener := newListener(w.ctx, w)
 
 	w.listener = listener
 	w.consumer = consumer
