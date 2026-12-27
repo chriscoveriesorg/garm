@@ -23,7 +23,6 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/cloudbase/garm/cache"
-	"github.com/cloudbase/garm/config"
 	dbCommon "github.com/cloudbase/garm/database/common"
 	"github.com/cloudbase/garm/database/watcher"
 	"github.com/cloudbase/garm/params"
@@ -34,7 +33,7 @@ import (
 
 const scaleSetRetryLoopInterval = 5 * time.Second
 
-func NewController(ctx context.Context, store dbCommon.Store, entity params.ForgeEntity, providers map[string]common.Provider, capacityTiers []config.CapacityTier) (*Controller, error) {
+func NewController(ctx context.Context, store dbCommon.Store, entity params.ForgeEntity, providers map[string]common.Provider, tierOracle *TierOracle) (*Controller, error) {
 	consumerID := fmt.Sprintf("scaleset-controller-%s", entity.ID)
 
 	ctx = garmUtil.WithSlogContext(
@@ -51,7 +50,7 @@ func NewController(ctx context.Context, store dbCommon.Store, entity params.Forg
 		providers:  providers,
 		store:      store,
 		backoff:    workersCommon.NewBackoff(workersCommon.DefaultBackoffConfig()),
-		tierOracle: NewTierOracle(capacityTiers),
+		tierOracle: tierOracle,
 	}, nil
 }
 

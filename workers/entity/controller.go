@@ -28,6 +28,7 @@ import (
 	"github.com/cloudbase/garm/runner/common"
 	garmUtil "github.com/cloudbase/garm/util"
 	workersCommon "github.com/cloudbase/garm/workers/common"
+	"github.com/cloudbase/garm/workers/scaleset"
 )
 
 const retryLoopInterval = 5 * time.Second
@@ -40,12 +41,12 @@ func NewController(ctx context.Context, store dbCommon.Store, providers map[stri
 	ctx = auth.GetAdminContext(ctx)
 
 	return &Controller{
-		consumerID:    consumerID,
-		ctx:           ctx,
-		store:         store,
-		providers:     providers,
-		backoff:       workersCommon.NewBackoff(workersCommon.DefaultBackoffConfig()),
-		capacityTiers: capacityTiers,
+		consumerID: consumerID,
+		ctx:        ctx,
+		store:      store,
+		providers:  providers,
+		backoff:    workersCommon.NewBackoff(workersCommon.DefaultBackoffConfig()),
+		TierOracle: scaleset.NewTierOracle(capacityTiers),
 	}, nil
 }
 
@@ -56,8 +57,10 @@ type Controller struct {
 	consumer dbCommon.Consumer
 	store    dbCommon.Store
 
-	providers     map[string]common.Provider
-	capacityTiers []config.CapacityTier
+	providers map[string]common.Provider
+	// TierOracle is the single capacity-order oracle for all of GARM,
+	// shared across every entity, organisation and repository alike.
+	TierOracle *scaleset.TierOracle
 	// sync.Map[string]*Worker
 	Entities sync.Map
 

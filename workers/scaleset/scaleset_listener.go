@@ -121,7 +121,7 @@ func (l *scaleSetListener) Start() error {
 	if stats := session.InitialStatistics(); stats != nil {
 		l.noteStatistics(stats)
 		if l.tierOracle != nil {
-			l.tierOracle.Report(scaleSet.Name, scaleSet.Enabled, scaleSet.MaxRunners,
+			l.tierOracle.Report(scaleSet.Name, scaleSet.ID, scaleSet.Enabled, scaleSet.MaxRunners,
 				stats.TotalAssignedJobs, stats.TotalRunningJobs, true)
 		}
 	}
@@ -377,7 +377,7 @@ func (l *scaleSetListener) loop() {
 				l.noteStatistics(msg.Statistics)
 			}
 			if l.tierOracle != nil {
-				l.tierOracle.Report(scaleSet.Name, scaleSet.Enabled, maxRunners, assigned, running, hasStats)
+				l.tierOracle.Report(scaleSet.Name, scaleSet.ID, scaleSet.Enabled, maxRunners, assigned, running, hasStats)
 			}
 			if !msg.IsNil() {
 				// Longpoll returns after 50 seconds. If no message arrives during that interval

@@ -15,6 +15,7 @@ package scaleset
 
 import (
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -101,7 +102,11 @@ type TierOracle struct {
 	// map is unambiguous.
 	classes []*oracleClass
 	classOf map[string]*oracleClass
-	now     func() time.Time
+	// reporters records which scale set database IDs have reported under
+	// each name. The ID is unique across all of GARM's single database,
+	// so two IDs under one name mean the name exists twice.
+	reporters map[string]map[uint]bool
+	now       func() time.Time
 }
 
 type oracleClass struct {
@@ -111,6 +116,10 @@ type oracleClass struct {
 	openEvery map[string]time.Duration
 	noTaker   time.Duration
 	sets      map[string]*tierSetState
+	// degraded is set when one listed name reports from two different
+	// scale sets: names must be unique across all of GARM for the order
+	// to mean anything, so the class fails open, exactly as unconfigured.
+	degraded bool
 }
 
 // NewTierOracle builds the oracle from configuration. A nil or empty class
@@ -121,8 +130,9 @@ func NewTierOracle(classes []config.CapacityTier) *TierOracle {
 		return nil
 	}
 	oracle := &TierOracle{
-		classOf: map[string]*oracleClass{},
-		now:     time.Now,
+		classOf:   map[string]*oracleClass{},
+		reporters: map[string]map[uint]bool{},
+		now:       time.Now,
 	}
 	for _, class := range classes {
 		built := &oracleClass{
@@ -175,11 +185,16 @@ func (o *TierOracle) stateLocked(class *oracleClass, name string) *tierSetState 
 }
 
 // Report feeds one listener's freshest knowledge into the oracle: the set's
-// enabled flag, its maximum, and the broker statistics of the last message
-// or of the session creation answer. A poll without a message carries no
-// new statistics and passes hasStatistics false. Every successful poll,
-// empty or not, proves the listener is answering.
-func (o *TierOracle) Report(name string, enabled bool, maxRunners uint, totalAssigned, totalRunning int, hasStatistics bool) {
+// database ID, which is unique across all of GARM, its enabled flag, its
+// maximum, and the broker statistics of the last message or of the session
+// creation answer. A poll without a message carries no new statistics and
+// passes hasStatistics false. Every successful poll, empty or not, proves
+// the listener is answering.
+//
+// If two different IDs ever report under one name, the name exists twice
+// in the installation and the order cannot know which set is which: the
+// class is marked degraded and behaves exactly as unconfigured.
+func (o *TierOracle) Report(name string, id uint, enabled bool, maxRunners uint, totalAssigned, totalRunning int, hasStatistics bool) {
 	if o == nil {
 		return
 	}
@@ -190,6 +205,17 @@ func (o *TierOracle) Report(name string, enabled bool, maxRunners uint, totalAss
 	now := o.now()
 	o.mux.Lock()
 	defer o.mux.Unlock()
+	ids := o.reporters[name]
+	if ids == nil {
+		ids = map[uint]bool{}
+		o.reporters[name] = ids
+	}
+	ids[id] = true
+	if len(ids) > 1 && !class.degraded {
+		class.degraded = true
+		slog.Warn("capacity_tier: scale set name exists twice, class fails open",
+			"scale_set_name", name, "class", class.name)
+	}
 	state := o.stateLocked(class, name)
 	state.enabled = enabled
 	state.lastPoll = now
@@ -238,6 +264,9 @@ func (o *TierOracle) AdvertisedCapacity(name string, maxRunners uint) (uint, str
 	now := o.now()
 	o.mux.Lock()
 	defer o.mux.Unlock()
+	if class.degraded {
+		return maxRunners, "name exists twice, class open"
+	}
 
 	// The deadlock escape outranks every other consideration. Only a set
 	// that is enabled and still answering can hold a rescuable job: a dead

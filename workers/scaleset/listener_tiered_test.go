@@ -254,6 +254,20 @@ func tieredTestScaleSet(id uint, scaleSetID int, orgID, name string, maxRunners 
 	}
 }
 
+// tieredTestRepoScaleSet is a set registered to one repository, the shape
+// the host-restricted overflow sets take.
+func tieredTestRepoScaleSet(id uint, scaleSetID int, repoID, name string, maxRunners uint, tags []params.Tag) params.ScaleSet {
+	return params.ScaleSet{
+		ID:         id,
+		ScaleSetID: scaleSetID,
+		RepoID:     repoID,
+		Name:       name,
+		Enabled:    true,
+		MaxRunners: maxRunners,
+		Tags:       tags,
+	}
+}
+
 func TestTieredOrderThroughListenerAndWorker(t *testing.T) {
 	orgID := "test-org-id"
 	harness := newBrokerHarness(t)
@@ -284,19 +298,36 @@ func TestTieredOrderThroughListenerAndWorker(t *testing.T) {
 	})
 	require.NotNil(t, oracle)
 
+	// The overflow set belongs to a repository, the fast set to the
+	// organisation: the order reaches across entity kinds inside one
+	// class, which is exactly why the oracle is one shared object for all
+	// of GARM.
+	repoID := "test-repo-id"
+	repoEntity := params.ForgeEntity{ID: repoID, EntityType: params.ForgeEntityTypeRepository}
+	repoCli := ghMocks.NewGithubClient(t)
+	repoCli.On("GetEntity").Return(repoEntity).Maybe()
+	repoCli.On("GithubBaseURL").Return(baseURL).Maybe()
+	repoCli.On("CreateEntityRegistrationToken", mock.Anything).Return(
+		&github.RegistrationToken{Token: &tokenString, ExpiresAt: &github.Timestamp{Time: expiry}}, nil, nil).Maybe()
+	cache.SetGithubClient(repoID, repoCli)
+
 	tags := []params.Tag{{Name: "self-hosted"}, {Name: "linux"}}
 	fastSet := tieredTestScaleSet(1, 11, orgID, "fast-org", 3, tags)
-	overflowSet := tieredTestScaleSet(2, 22, orgID, "overflow-org", 4, tags)
+	overflowSet := tieredTestRepoScaleSet(2, 22, repoID, "overflow-org", 4, tags)
 
 	newWorker := func(scaleSet params.ScaleSet) *Worker {
 		store := dbMocks.NewStore(t)
 		store.On("SetScaleSetLastMessageID", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		store.On("SetScaleSetDesiredRunnerCount", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+		setEntity, err := scaleSet.GetEntity()
+		if err != nil {
+			t.Fatalf("scale set entity: %v", err)
+		}
 		return &Worker{
 			ctx:            ctx,
 			store:          store,
 			scaleSet:       scaleSet,
-			entity:         entity,
+			entity:         setEntity,
 			controllerInfo: params.ControllerInfo{ControllerID: uuid.New()},
 			runners:        map[string]params.Instance{},
 			tierOracle:     oracle,
@@ -325,8 +356,9 @@ func TestTieredOrderThroughListenerAndWorker(t *testing.T) {
 	harness.requireHeaderEventually("fast-org", 3, "fast-org always open")
 
 	// Phase 2: fast-org's first statistics arrive in a message: one job
-	// assigned, one running. The free place closes the overflow; it
-	// advertises its own assigned jobs, zero here.
+	// assigned, one running. The free place in the organisation's set
+	// closes the repository's overflow; it advertises its own assigned
+	// jobs, zero here.
 	harness.setScript("fast-org", brokerScriptEntry{assigned: 1, running: 1})
 	harness.requireHeaderEventually("overflow-org", 0, "free place in fast-org")
 	harness.requireHeaderStays("fast-org", 3, 500*time.Millisecond, "earliest tier")
