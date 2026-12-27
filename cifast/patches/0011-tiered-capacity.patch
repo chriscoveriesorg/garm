@@ -1507,9 +1507,18 @@ index f3293e38..61ed2e16 100644
  	default:
  		slog.DebugContext(w.ctx, "invalid operation type; ignoring", "operation_type", event.Operation)
 diff --git a/workers/scaleset/scaleset_helper.go b/workers/scaleset/scaleset_helper.go
-index 194c41b3..0563345e 100644
+index 194c41b3..661617bd 100644
 --- a/workers/scaleset/scaleset_helper.go
 +++ b/workers/scaleset/scaleset_helper.go
+@@ -30,7 +30,7 @@ import (
+ )
+ 
+ func (w *Worker) GetScaleSetClient() (*scalesets.ScaleSetClient, error) {
+-	scaleSetEntity, err := w.scaleSet.GetEntity()
++	scaleSetEntity, err := w.GetScaleSet().GetEntity()
+ 	if err != nil {
+ 		return nil, fmt.Errorf("getting entity: %w", err)
+ 	}
 @@ -48,6 +48,8 @@ func (w *Worker) GetScaleSetClient() (*scalesets.ScaleSetClient, error) {
  }
  
@@ -1519,6 +1528,38 @@ index 194c41b3..0563345e 100644
  	return w.scaleSet
  }
  
+@@ -56,18 +58,19 @@ func (w *Worker) Owner() string {
+ }
+ 
+ func (w *Worker) SetLastMessageID(id int64) error {
+-	if err := w.store.SetScaleSetLastMessageID(w.ctx, w.scaleSet.ID, id); err != nil {
++	if err := w.store.SetScaleSetLastMessageID(w.ctx, w.GetScaleSet().ID, id); err != nil {
+ 		return fmt.Errorf("setting last message ID: %w", err)
+ 	}
+ 	return nil
+ }
+ 
+ func (w *Worker) RecordJobEvents(messageID int64, jobs []params.ScaleSetJobMessage) error {
+-	return w.store.AppendScaleSetJobEvents(w.ctx, w.scaleSet, messageID, jobs)
++	return w.store.AppendScaleSetJobEvents(w.ctx, w.GetScaleSet(), messageID, jobs)
+ }
+ 
+ func (w *Worker) recordOrUpdateJob(job params.ScaleSetJobMessage) error {
+-	jobParams := job.ToScaleSetJob(w.scaleSet.ID, w.scaleSet.GitHubRunnerGroup)
++	scaleSet := w.GetScaleSet()
++	jobParams := job.ToScaleSetJob(scaleSet.ID, scaleSet.GitHubRunnerGroup)
+ 
+ 	baseURL := strings.TrimRight(w.entity.Credentials.BaseURL, "/")
+ 	if baseURL != "" {
+@@ -213,7 +216,7 @@ func (w *Worker) HandleJobsAvailable(jobs []params.ScaleSetJobMessage) error {
+ }
+ 
+ func (w *Worker) SetDesiredRunnerCount(count int) error {
+-	if err := w.store.SetScaleSetDesiredRunnerCount(w.ctx, w.scaleSet.ID, count); err != nil {
++	if err := w.store.SetScaleSetDesiredRunnerCount(w.ctx, w.GetScaleSet().ID, count); err != nil {
+ 		return fmt.Errorf("setting desired runner count: %w", err)
+ 	}
+ 	return nil
 diff --git a/workers/scaleset/scaleset_listener.go b/workers/scaleset/scaleset_listener.go
 index fb3a7185..b0d5444d 100644
 --- a/workers/scaleset/scaleset_listener.go
