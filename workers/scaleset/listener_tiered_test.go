@@ -34,7 +34,6 @@ import (
 	"github.com/cloudbase/garm/cache"
 	"github.com/cloudbase/garm/config"
 	dbCommon "github.com/cloudbase/garm/database/common"
-	dbMocks "github.com/cloudbase/garm/database/common/mocks"
 	"github.com/cloudbase/garm/params"
 	ghMocks "github.com/cloudbase/garm/runner/common/mocks"
 )
@@ -67,6 +66,21 @@ type brokerScriptEntry struct {
 	assigned   int
 	running    int
 	available  int
+}
+
+// tieredTestStore embeds the store interface so the test compiles against
+// its full surface; only the two methods the listener ever calls on this
+// path are implemented, and anything else panics, as it should.
+type tieredTestStore struct {
+	dbCommon.Store
+}
+
+func (tieredTestStore) SetScaleSetLastMessageID(_ context.Context, _ uint, _ int64) error {
+	return nil
+}
+
+func (tieredTestStore) SetScaleSetDesiredRunnerCount(_ context.Context, _ uint, _ int) error {
+	return nil
 }
 
 func newBrokerHarness(t *testing.T) *brokerHarness {
@@ -316,16 +330,13 @@ func TestTieredOrderThroughListenerAndWorker(t *testing.T) {
 	overflowSet := tieredTestRepoScaleSet(2, 22, repoID, "overflow-org", 4, tags)
 
 	newWorker := func(scaleSet params.ScaleSet) *Worker {
-		store := dbMocks.NewStore(t)
-		store.On("SetScaleSetLastMessageID", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-		store.On("SetScaleSetDesiredRunnerCount", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		setEntity, err := scaleSet.GetEntity()
 		if err != nil {
 			t.Fatalf("scale set entity: %v", err)
 		}
 		return &Worker{
 			ctx:            ctx,
-			store:          store,
+			store:          tieredTestStore{},
 			scaleSet:       scaleSet,
 			entity:         setEntity,
 			controllerInfo: params.ControllerInfo{ControllerID: uuid.New()},
