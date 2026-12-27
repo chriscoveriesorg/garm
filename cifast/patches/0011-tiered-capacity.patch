@@ -1050,10 +1050,10 @@ index eeee3957..d781c371 100644
  		// Some error may have occurred when the scale set was first created, so we
 diff --git a/workers/scaleset/listener_tiered_test.go b/workers/scaleset/listener_tiered_test.go
 new file mode 100644
-index 00000000..61d1ad99
+index 00000000..8babc865
 --- /dev/null
 +++ b/workers/scaleset/listener_tiered_test.go
-@@ -0,0 +1,538 @@
+@@ -0,0 +1,546 @@
 +// Copyright 2025 Cloudbase Solutions SRL
 +//
 +//	Licensed under the Apache License, Version 2.0 (the "License");
@@ -1118,6 +1118,11 @@ index 00000000..61d1ad99
 +	// dropped connection or a broker error reaches the listener: an error
 +	// that is neither a cancellation nor an authorization failure.
 +	failNext map[string]int
++	// seed is the statistics snapshot the session creation answer
++	// carries, per set. The default seeds fast-org as full, the restart
++	// shape the first test proves; a test that needs another restart
++	// shape rewrites it before the listeners start.
++	seed map[string]brokerScriptEntry
 +}
 +
 +type brokerScriptEntry struct {
@@ -1160,6 +1165,9 @@ index 00000000..61d1ad99
 +		pollCount:   map[string]int{},
 +		messageSent: map[string]int64{},
 +		failNext:    map[string]int{},
++		seed: map[string]brokerScriptEntry{
++			"fast-org": {assigned: 3, running: 3},
++		},
 +	}
 +	mux := http.NewServeMux()
 +	mux.HandleFunc("/actions/runner-registration", h.handleRunnerRegistration)
@@ -1203,16 +1211,12 @@ index 00000000..61d1ad99
 +		}
 +		name := sessionSetName[id]
 +		sessionID := "11111111-1111-1111-1111-111111111111"
-+		// The broker's session answer carries a statistics snapshot. The
-+		// harness seeds fast-org as full: after a restart its figures must
-+		// keep the overflow open before the first message arrives, which
-+		// phase 1 of the test then proves through the header.
-+		seedAssigned := 0
-+		seedRunning := 0
-+		if name == "fast-org" {
-+			seedAssigned = 3
-+			seedRunning = 3
-+		}
++		// The broker's session answer carries a statistics snapshot.
++		h.mux.Lock()
++		seedEntry := h.seed[name]
++		h.mux.Unlock()
++		seedAssigned := seedEntry.assigned
++		seedRunning := seedEntry.running
 +		session := map[string]any{
 +			"sessionId":               sessionID,
 +			"ownerName":               "test-owner",
@@ -1538,9 +1542,13 @@ index 00000000..61d1ad99
 +	fastSet := tieredTestScaleSet(1, 11, orgID, "fast-org", 3, tags)
 +	overflowSet := tieredTestRepoScaleSet(2, 22, repoID, "overflow-org", 4, tags)
 +
-+	// fast-org has one job of three places from the very beginning, so
-+	// the overflow is soft-closed at zero for the whole test: every poll
-+	// at the overflow's maximum is the probe and nothing else.
++	// fast-org has one job of three places from the very beginning,
++	// session seeding included, so the overflow is soft-closed at zero
++	// for the whole test: every poll at the overflow's maximum is the
++	// probe and nothing else.
++	harness.mux.Lock()
++	harness.seed["fast-org"] = brokerScriptEntry{assigned: 1, running: 1}
++	harness.mux.Unlock()
 +	harness.setScript("fast-org", brokerScriptEntry{assigned: 1, running: 1})
 +
 +	newWorker := func(scaleSet params.ScaleSet) *Worker {
