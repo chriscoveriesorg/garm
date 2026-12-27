@@ -1,0 +1,1673 @@
+diff --git a/cmd/garm/cmd/run.go b/cmd/garm/cmd/run.go
+index 0294f3d9..24f6ba18 100644
+--- a/cmd/garm/cmd/run.go
++++ b/cmd/garm/cmd/run.go
+@@ -209,7 +209,7 @@ func initInfrastructure(ctx context.Context, cfg *config.Config, hub *websocket.
+ 	if err != nil && (cfg.Default.ScaleSetPreferenceFile != "" || !os.IsNotExist(err)) {
+ 		slog.WarnContext(ctx, "ignoring scale set preferences", "error", err)
+ 	}
+-	entityCtrl, err := entity.NewController(ctx, db, loadedProviders, preferences)
++	entityCtrl, err := entity.NewController(ctx, db, loadedProviders, preferences, cfg.CapacityTiers)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("creating entity controller: %w", err)
+ 	}
+diff --git a/config/config.go b/config/config.go
+index db6f1a5b..871ebef3 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -84,14 +84,75 @@ func NewConfig(cfgFile string) (*Config, error) {
+ }
+ 
+ type Config struct {
+-	Default   Default    `toml:"default" json:"default"`
+-	APIServer APIServer  `toml:"apiserver,omitempty" json:"apiserver,omitempty"`
+-	Metrics   Metrics    `toml:"metrics,omitempty" json:"metrics,omitempty"`
+-	Database  Database   `toml:"database,omitempty" json:"database,omitempty"`
+-	Providers []Provider `toml:"provider,omitempty" json:"provider,omitempty"`
+-	JWTAuth   JWTAuth    `toml:"jwt_auth" json:"jwt-auth"`
+-	Logging   Logging    `toml:"logging" json:"logging"`
+-	Proxy     Proxy      `toml:"proxy" json:"proxy"`
++	Default       Default        `toml:"default" json:"default"`
++	APIServer     APIServer      `toml:"apiserver,omitempty" json:"apiserver,omitempty"`
++	Metrics       Metrics        `toml:"metrics,omitempty" json:"metrics,omitempty"`
++	Database      Database       `toml:"database,omitempty" json:"database,omitempty"`
++	Providers     []Provider     `toml:"provider,omitempty" json:"provider,omitempty"`
++	JWTAuth       JWTAuth        `toml:"jwt_auth" json:"jwt-auth"`
++	Logging       Logging        `toml:"logging" json:"logging"`
++	Proxy         Proxy          `toml:"proxy" json:"proxy"`
++	CapacityTiers []CapacityTier `toml:"capacity_tier,omitempty" json:"capacity_tier,omitempty"`
++}
++
++// CapacityTier classes order scale sets into overflow tiers. A class is
++// exactly the scale sets listed in its Tiers: nothing is guessed from a
++// name, and labels play no part in the classification. Tiers are tried
++// front to back; a set in a later tier advertises only its assigned jobs
++// as long as an earlier tier still has a free place, and its full
++// MaxRunners once the earlier ones are full, closed, not answering or
++// without figures. Without any capacity_tier section GARM advertises
++// exactly what it advertises today.
++type CapacityTier struct {
++	// Name is documentation only.
++	Name string `toml:"name" json:"name"`
++	// Tiers lists scale set names tier by tier, earliest first. Every set
++	// in one tier is equivalent; a set absent from every tier is treated
++	// as belonging to the earliest tier (fail open).
++	Tiers [][]string `toml:"tiers" json:"tiers"`
++	// NoTakerSeconds is how long a job in this class may stay assigned
++	// without a runner taking it before every tier opens fully. Zero uses
++	// the default of 60 seconds.
++	NoTakerSeconds int `toml:"no_taker_seconds,omitempty" json:"no_taker_seconds,omitempty"`
++	// OpenEvery gives, per scale set name, an interval in seconds. While
++	// the set is soft-closed it still advertises its full maximum for one
++	// poll each time the interval has passed, so jobs that only this set
++	// can take get a chance to be assigned. A set without an entry never
++	// does.
++	OpenEvery map[string]int `toml:"open_every,omitempty" json:"open_every,omitempty"`
++}
++
++func (c CapacityTier) Validate() error {
++	if len(c.Tiers) == 0 {
++		return fmt.Errorf("capacity_tier %q: at least one tier is required", c.Name)
++	}
++	names := map[string]bool{}
++	for _, tier := range c.Tiers {
++		if len(tier) == 0 {
++			return fmt.Errorf("capacity_tier %q: empty tier", c.Name)
++		}
++		for _, name := range tier {
++			if name == "" {
++				return fmt.Errorf("capacity_tier %q: empty scale set name", c.Name)
++			}
++			if names[name] {
++				return fmt.Errorf("capacity_tier %q: scale set %q in two tiers", c.Name, name)
++			}
++			names[name] = true
++		}
++	}
++	if c.NoTakerSeconds < 0 {
++		return fmt.Errorf("capacity_tier %q: no_taker_seconds must not be negative", c.Name)
++	}
++	for name, seconds := range c.OpenEvery {
++		if seconds <= 0 {
++			return fmt.Errorf("capacity_tier %q: open_every for %q must be positive", c.Name, name)
++		}
++		if !names[name] {
++			return fmt.Errorf("capacity_tier %q: open_every for %q, which is in no tier", c.Name, name)
++		}
++	}
++	return nil
+ }
+ 
+ // Validate validates the config
+@@ -134,6 +195,21 @@ func (c *Config) Validate() error {
+ 		}
+ 	}
+ 
++	tieredSets := map[string]string{}
++	for _, class := range c.CapacityTiers {
++		if err := class.Validate(); err != nil {
++			return err
++		}
++		for _, tier := range class.Tiers {
++			for _, name := range tier {
++				if other, dup := tieredSets[name]; dup {
++					return fmt.Errorf("capacity_tier %q: scale set %q is also in %q: a set in two classes is a configuration error", class.Name, name, other)
++				}
++				tieredSets[name] = class.Name
++			}
++		}
++	}
++
+ 	return nil
+ }
+ 
+diff --git a/config/config_capacity_tier_test.go b/config/config_capacity_tier_test.go
+new file mode 100644
+index 00000000..3a7da9b5
+--- /dev/null
++++ b/config/config_capacity_tier_test.go
+@@ -0,0 +1,94 @@
++// Copyright 2025 Cloudbase Solutions SRL
++//
++//	Licensed under the Apache License, Version 2.0 (the "License");
++//	you may not use this file except in compliance with the License.
++//	You may obtain a copy of the License at
++//
++//	     http://www.apache.org/licenses/LICENSE-2.0
++//
++//	Unless required by applicable law or agreed to in writing, software
++//	distributed under the License is distributed on an "AS IS" BASIS,
++//	WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//	See the License for the specific language governing permissions and
++//	limitations under the License.
++package config
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func validTier() CapacityTier {
++	return CapacityTier{
++		Name: "large",
++		Tiers: [][]string{
++			{"fast-org"},
++			{"second-org"},
++			{"spare-a-org", "spare-b-org"},
++			{"overflow-org"},
++		},
++	}
++}
++
++func TestCapacityTierValidates(t *testing.T) {
++	t.Parallel()
++	require.NoError(t, validTier().Validate())
++}
++
++func TestCapacityTierRejectsEmptyTiers(t *testing.T) {
++	t.Parallel()
++	tier := validTier()
++	tier.Tiers = nil
++	require.Error(t, tier.Validate())
++}
++
++func TestCapacityTierRejectsASetInTwoTiers(t *testing.T) {
++	t.Parallel()
++	tier := validTier()
++	tier.Tiers[1] = append(tier.Tiers[1], "fast-org")
++	require.Error(t, tier.Validate())
++}
++
++func TestCapacityTierRejectsNegativeNoTaker(t *testing.T) {
++	t.Parallel()
++	tier := validTier()
++	tier.NoTakerSeconds = -1
++	require.Error(t, tier.Validate())
++}
++
++func TestCapacityTierRejectsOpenEveryForAnUnlistedSet(t *testing.T) {
++	t.Parallel()
++	tier := validTier()
++	tier.OpenEvery = map[string]int{"never-in-a-tier": 300}
++	require.Error(t, tier.Validate())
++}
++
++func TestCapacityTierRejectsNonpositiveOpenEvery(t *testing.T) {
++	t.Parallel()
++	tier := validTier()
++	tier.OpenEvery = map[string]int{"second-org": 0}
++	require.Error(t, tier.Validate())
++}
++
++func TestCapacityTierAcceptsOpenEveryForAListedSet(t *testing.T) {
++	t.Parallel()
++	tier := validTier()
++	tier.OpenEvery = map[string]int{"second-org": 300}
++	require.NoError(t, tier.Validate())
++}
++
++func TestConfigRejectsASetInTwoClasses(t *testing.T) {
++	cfg := getDefaultConfig(t)
++	second := validTier()
++	second.Name = "small"
++	second.Tiers = [][]string{{"fast-small"}, {"second-small"}}
++	cfg.CapacityTiers = []CapacityTier{validTier(), second}
++	require.NoError(t, cfg.Validate())
++
++	clashing := validTier()
++	clashing.Name = "clash"
++	clashing.Tiers = [][]string{{"fast-org"}, {"other"}}
++	cfg.CapacityTiers = []CapacityTier{validTier(), clashing}
++	require.Error(t, cfg.Validate(), "a set in two classes is a configuration error")
++}
+diff --git a/doc/configuration.md b/doc/configuration.md
+index a6d6e8c5..990e25ee 100644
+--- a/doc/configuration.md
++++ b/doc/configuration.md
+@@ -222,6 +222,51 @@ While GARM supports TLS natively, using a reverse proxy (e.g. nginx) for TLS ter
+ | -------- | --------- | ------------- |
+ | `enable` | `true` | Enable the Web UI at `/ui/` |
+ 
++## [[capacity_tier]]
++
++Optional, and empty by default. Each `[[capacity_tier]]` section orders scale sets into overflow tiers. Without any section GARM behaves exactly as before: every scale set listener advertises its scale set's `max_runners` as `X-ScaleSetMaxCapacity` on every long poll.
++
++A class is exactly the scale sets listed in its `tiers`: nothing is guessed from a name, and labels play no part in the classification. A scale set name in two classes is a configuration error; a listed name that no existing scale set matches is a warning at startup.
++
++When classes are configured, a set listed in a later tier advertises only the jobs currently assigned to it - running plus waiting, so a runner that is still starting is already counted - as long as an earlier tier still has a free place: enabled, answering its long poll within two poll cycles, holding broker statistics, and holding fewer assigned jobs than its maximum. A set whose statistics have never arrived does not count as a free place, so right after a restart a possibly-full set cannot hold the overflow closed. Once every earlier tier is full, closed, silent or without figures, the set advertises its full `max_runners`. The advertised number only gates new assignments; jobs already assigned to a set always run there. `max_runners` in the database is never read or written by this logic beyond what it is today.
++
++Scale sets that no class lists fail open and always advertise their full `max_runners`.
++
++Deadlock escape: if any enabled, answering set in a class has a job assigned without a runner taking it for more than `no_taker_seconds` (default 60), every tier of that class advertises its full `max_runners` until the job starts. Sets that are closed or not answering cannot fire the escape; they already open the later tiers through the rules above.
++
++Interval opening: a set with an `open_every` entry opens for one poll at its full `max_runners` each time the interval has passed, even while an earlier tier has a free place, then closes again. This gives jobs that only this set can take a chance to be assigned. A set without an entry never does.
++
++Every change of a set's advertised capacity is logged at info level with the reason and the broker's last job counts.
++
++```toml
++[[capacity_tier]]
++name = "large"
++tiers = [
++  ["fast-org"],
++  ["second-org"],
++  ["spare-a-org", "spare-b-org"],
++  ["overflow-org"],
++]
++# no_taker_seconds = 60
++
++[capacity_tier.open_every]
++second-org = 300
++
++[[capacity_tier]]
++name = "small"
++tiers = [
++  ["fast-small"],
++  ["second-small"],
++]
++```
++
++| Option | Default | Description |
++| -------- | --------- | ------------- |
++| `name` | (required) | Documentation name of the class |
++| `tiers` | (required) | Scale set names tier by tier, earliest first; every set in one tier is equivalent |
++| `no_taker_seconds` | `60` | How long an assigned job may stay untaken before every tier opens |
++| `open_every` | none | Map of scale set name to seconds: open one poll per interval even while soft-closed |
++
+ ## Available providers
+ 
+ | Provider | Repository |
+diff --git a/workers/entity/controller.go b/workers/entity/controller.go
+index 3a44750b..717c0794 100644
+--- a/workers/entity/controller.go
++++ b/workers/entity/controller.go
+@@ -32,7 +32,7 @@ import (
+ 
+ const retryLoopInterval = 5 * time.Second
+ 
+-func NewController(ctx context.Context, store dbCommon.Store, providers map[string]common.Provider, preferences map[uint]config.ScaleSetPreference) (*Controller, error) {
++func NewController(ctx context.Context, store dbCommon.Store, providers map[string]common.Provider, preferences map[uint]config.ScaleSetPreference, capacityTiers []config.CapacityTier) (*Controller, error) {
+ 	consumerID := "entity-controller"
+ 	ctx = garmUtil.WithSlogContext(
+ 		ctx,
+@@ -40,12 +40,13 @@ func NewController(ctx context.Context, store dbCommon.Store, providers map[stri
+ 	ctx = auth.GetAdminContext(ctx)
+ 
+ 	return &Controller{
+-		consumerID:  consumerID,
+-		ctx:         ctx,
+-		store:       store,
+-		providers:   providers,
+-		preferences: preferences,
+-		backoff:     workersCommon.NewBackoff(workersCommon.DefaultBackoffConfig()),
++		consumerID:    consumerID,
++		ctx:           ctx,
++		store:         store,
++		providers:     providers,
++		preferences:   preferences,
++		capacityTiers: capacityTiers,
++		backoff:       workersCommon.NewBackoff(workersCommon.DefaultBackoffConfig()),
+ 	}, nil
+ }
+ 
+@@ -56,8 +57,9 @@ type Controller struct {
+ 	consumer dbCommon.Consumer
+ 	store    dbCommon.Store
+ 
+-	providers   map[string]common.Provider
+-	preferences map[uint]config.ScaleSetPreference
++	providers     map[string]common.Provider
++	preferences   map[uint]config.ScaleSetPreference
++	capacityTiers []config.CapacityTier
+ 	// sync.Map[string]*Worker
+ 	Entities sync.Map
+ 
+@@ -124,7 +126,7 @@ func (c *Controller) loadAllEnterprises() {
+ // storeEntityWorker creates a worker for the entity and stores it.
+ // The retry loop will start it.
+ func (c *Controller) storeEntityWorker(entity params.ForgeEntity) {
+-	worker, err := NewWorker(c.ctx, c.store, entity, c.providers, c.preferences)
++	worker, err := NewWorker(c.ctx, c.store, entity, c.providers, c.preferences, c.capacityTiers)
+ 	if err != nil {
+ 		slog.ErrorContext(c.ctx, "creating worker", "entity_id", entity.ID, "error", err)
+ 		return
+diff --git a/workers/entity/controller_watcher.go b/workers/entity/controller_watcher.go
+index 5a48e23a..e5cbd5ec 100644
+--- a/workers/entity/controller_watcher.go
++++ b/workers/entity/controller_watcher.go
+@@ -144,7 +144,7 @@ func (c *Controller) handleWatcherUpdateOperation(entity params.ForgeEntity) {
+ }
+ 
+ func (c *Controller) handleWatcherCreateOperation(entity params.ForgeEntity) {
+-	worker, err := NewWorker(c.ctx, c.store, entity, c.providers, c.preferences)
++	worker, err := NewWorker(c.ctx, c.store, entity, c.providers, c.preferences, c.capacityTiers)
+ 	if err != nil {
+ 		slog.ErrorContext(c.ctx, "creating worker from repository", "entity_type", entity.EntityType, "error", err)
+ 		return
+diff --git a/workers/entity/worker.go b/workers/entity/worker.go
+index 607a8303..c88f409d 100644
+--- a/workers/entity/worker.go
++++ b/workers/entity/worker.go
+@@ -35,7 +35,7 @@ import (
+ 	"github.com/cloudbase/garm/workers/scaleset"
+ )
+ 
+-func NewWorker(ctx context.Context, store dbCommon.Store, entity params.ForgeEntity, providers map[string]common.Provider, preferences map[uint]config.ScaleSetPreference) (*Worker, error) {
++func NewWorker(ctx context.Context, store dbCommon.Store, entity params.ForgeEntity, providers map[string]common.Provider, preferences map[uint]config.ScaleSetPreference, capacityTiers []config.CapacityTier) (*Worker, error) {
+ 	consumerID := fmt.Sprintf("entity-worker-%s", entity.ID)
+ 
+ 	ctx = garmUtil.WithSlogContext(
+@@ -43,12 +43,13 @@ func NewWorker(ctx context.Context, store dbCommon.Store, entity params.ForgeEnt
+ 		slog.Any("worker", consumerID))
+ 
+ 	return &Worker{
+-		ctx:         ctx,
+-		consumerID:  consumerID,
+-		store:       store,
+-		Entity:      entity,
+-		providers:   providers,
+-		preferences: preferences,
++		ctx:           ctx,
++		consumerID:    consumerID,
++		store:         store,
++		Entity:        entity,
++		providers:     providers,
++		preferences:   preferences,
++		capacityTiers: capacityTiers,
+ 	}, nil
+ }
+ 
+@@ -63,6 +64,7 @@ type Worker struct {
+ 	Entity             params.ForgeEntity
+ 	providers          map[string]common.Provider
+ 	preferences        map[uint]config.ScaleSetPreference
++	capacityTiers      []config.CapacityTier
+ 	scaleSetController *scaleset.Controller
+ 
+ 	eventQueue *workersCommon.UnboundedChan[dbCommon.ChangePayload]
+@@ -128,7 +130,7 @@ func (w *Worker) Start() (err error) {
+ 	w.ghCli = ghCli
+ 	cache.SetGithubClient(w.Entity.ID, ghCli)
+ 
+-	scaleSetController, err := scaleset.NewController(w.ctx, w.store, w.Entity, w.providers, w.preferences)
++	scaleSetController, err := scaleset.NewController(w.ctx, w.store, w.Entity, w.providers, w.preferences, w.capacityTiers)
+ 	if err != nil {
+ 		return fmt.Errorf("creating scale set controller: %w", err)
+ 	}
+diff --git a/workers/scaleset/controller.go b/workers/scaleset/controller.go
+index 83af9351..a2118548 100644
+--- a/workers/scaleset/controller.go
++++ b/workers/scaleset/controller.go
+@@ -34,7 +34,7 @@ import (
+ 
+ const scaleSetRetryLoopInterval = 5 * time.Second
+ 
+-func NewController(ctx context.Context, store dbCommon.Store, entity params.ForgeEntity, providers map[string]common.Provider, preferences map[uint]config.ScaleSetPreference) (*Controller, error) {
++func NewController(ctx context.Context, store dbCommon.Store, entity params.ForgeEntity, providers map[string]common.Provider, preferences map[uint]config.ScaleSetPreference, capacityTiers []config.CapacityTier) (*Controller, error) {
+ 	consumerID := fmt.Sprintf("scaleset-controller-%s", entity.ID)
+ 
+ 	ctx = garmUtil.WithSlogContext(
+@@ -50,6 +50,7 @@ func NewController(ctx context.Context, store dbCommon.Store, entity params.Forg
+ 		Entity:     entity,
+ 		providers:  providers,
+ 		capacity:   newCapacityPolicy(preferences),
++		tierOracle: NewTierOracle(capacityTiers),
+ 		store:      store,
+ 		backoff:    workersCommon.NewBackoff(workersCommon.DefaultBackoffConfig()),
+ 	}, nil
+@@ -99,7 +100,12 @@ type Controller struct {
+ 	store     dbCommon.Store
+ 	providers map[string]common.Provider
+ 	capacity  *capacityPolicy
+-	backoff   *workersCommon.Backoff
++
++	// tierOracle is shared by every scale set listener of this entity; nil
++	// when no capacity_tier is configured, which keeps the advertised
++	// capacity exactly what it is today.
++	tierOracle *TierOracle
++	backoff    *workersCommon.Backoff
+ 
+ 	eventQueue *workersCommon.UnboundedChan[dbCommon.ChangePayload]
+ 
+@@ -121,6 +127,19 @@ func (c *Controller) loadAllScaleSets() error {
+ 			continue
+ 		}
+ 	}
++
++	if c.tierOracle != nil {
++		existing := map[string]bool{}
++		for _, sSet := range scaleSets {
++			existing[sSet.Name] = true
++		}
++		for _, name := range c.tierOracle.ConfiguredNames() {
++			if !existing[name] {
++				slog.WarnContext(c.ctx, "capacity_tier lists a scale set that does not exist here",
++					"scale_set_name", name)
++			}
++		}
++	}
+ 	return nil
+ }
+ 
+diff --git a/workers/scaleset/controller_watcher.go b/workers/scaleset/controller_watcher.go
+index eeee3957..0d657cde 100644
+--- a/workers/scaleset/controller_watcher.go
++++ b/workers/scaleset/controller_watcher.go
+@@ -94,6 +94,7 @@ func (c *Controller) createScaleSetWorker(scaleSet params.ScaleSet) (*Worker, er
+ 		return nil, fmt.Errorf("creating scale set worker: %w", err)
+ 	}
+ 	worker.capacity = c.capacity
++	worker.tierOracle = c.tierOracle
+ 	return worker, nil
+ }
+ 
+diff --git a/workers/scaleset/listener_tiered_test.go b/workers/scaleset/listener_tiered_test.go
+new file mode 100644
+index 00000000..c11fbd44
+--- /dev/null
++++ b/workers/scaleset/listener_tiered_test.go
+@@ -0,0 +1,356 @@
++// Copyright 2025 Cloudbase Solutions SRL
++//
++//	Licensed under the Apache License, Version 2.0 (the "License");
++//	you may not use this file except in compliance with the License.
++//	You may obtain a copy of the License at
++//
++//	     http://www.apache.org/licenses/LICENSE-2.0
++//
++//	Unless required by applicable law or agreed to in writing, software
++//	distributed under the License is distributed on an "AS IS" BASIS,
++//	WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//	See the License for the specific language governing permissions and
++//	limitations under the License.
++package scaleset
++
++import (
++	"context"
++	"encoding/base64"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/google/go-github/v84/github"
++	"github.com/google/uuid"
++	"github.com/stretchr/testify/mock"
++	"github.com/stretchr/testify/require"
++
++	"github.com/cloudbase/garm/cache"
++	"github.com/cloudbase/garm/config"
++	dbCommon "github.com/cloudbase/garm/database/common"
++	dbMocks "github.com/cloudbase/garm/database/common/mocks"
++	"github.com/cloudbase/garm/params"
++	ghMocks "github.com/cloudbase/garm/runner/common/mocks"
++)
++
++// This file exercises the tiered capacity order through the real listener
++// and worker path: a scale set listener built the way the scaleset worker
++// builds it, fed by a scripted broker over HTTP, with the worker's own
++// scale set update applied in the middle, checking the number that goes
++// out in the X-ScaleSetMaxCapacity header. A test of the calculation alone
++// cannot prove the wiring; this one fails if the order has no effect at
++// all.
++
++// brokerHarness is one HTTP server playing the GitHub API, the actions
++// service and the message queue. Responses are scripted per scale set name
++// and can be changed while the listeners run.
++type brokerHarness struct {
++	t   *testing.T
++	srv *httptest.Server
++
++	mux         sync.Mutex
++	script      map[string]brokerScriptEntry
++	headers     map[string][]uint
++	pollCount   map[string]int
++	messageSent map[string]int64
++}
++
++type brokerScriptEntry struct {
++	// nilMessage answers 202, the broker's empty long poll.
++	nilMessage bool
++	assigned   int
++	running    int
++	available  int
++}
++
++func newBrokerHarness(t *testing.T) *brokerHarness {
++	t.Helper()
++	h := &brokerHarness{
++		t:           t,
++		script:      map[string]brokerScriptEntry{},
++		headers:     map[string][]uint{},
++		pollCount:   map[string]int{},
++		messageSent: map[string]int64{},
++	}
++	mux := http.NewServeMux()
++	mux.HandleFunc("/actions/runner-registration", h.handleRunnerRegistration)
++	mux.HandleFunc("/_apis/runtime/runnerscalesets/", h.handleScaleSetsAPI)
++	mux.HandleFunc("/queue/", h.handleQueue)
++	h.srv = httptest.NewServer(mux)
++	t.Cleanup(h.srv.Close)
++	return h
++}
++
++func fakeJWT(expiry time.Time) string {
++	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
++	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, expiry.Unix())))
++	return header + "." + payload + ".sig"
++}
++
++func (h *brokerHarness) handleRunnerRegistration(w http.ResponseWriter, r *http.Request) {
++	if r.Method != http.MethodPost {
++		w.WriteHeader(http.StatusMethodNotAllowed)
++		return
++	}
++	info := params.ActionsServiceAdminInfoResponse{
++		URL:   h.srv.URL,
++		Token: fakeJWT(time.Now().Add(time.Hour)),
++	}
++	w.Header().Set("Content-Type", "application/json")
++	_ = json.NewEncoder(w).Encode(info)
++}
++
++// sessionSetName maps scale set API IDs to the test's set names.
++var sessionSetName = map[int]string{11: "fast-org", 22: "overflow-org"}
++
++func (h *brokerHarness) handleScaleSetsAPI(w http.ResponseWriter, r *http.Request) {
++	rest := strings.TrimPrefix(r.URL.Path, "/_apis/runtime/runnerscalesets/")
++	parts := strings.Split(rest, "/")
++	if r.Method == http.MethodPost && len(parts) == 2 && parts[1] == "sessions" {
++		id := 0
++		if _, err := fmt.Sscanf(parts[0], "%d", &id); err != nil {
++			w.WriteHeader(http.StatusBadRequest)
++			return
++		}
++		name := sessionSetName[id]
++		sessionID := "11111111-1111-1111-1111-111111111111"
++		// The broker's session answer carries a statistics snapshot. The
++		// harness seeds fast-org as full: after a restart its figures must
++		// keep the overflow open before the first message arrives, which
++		// phase 1 of the test then proves through the header.
++		seedAssigned := 0
++		seedRunning := 0
++		if name == "fast-org" {
++			seedAssigned = 3
++			seedRunning = 3
++		}
++		session := map[string]any{
++			"sessionId":               sessionID,
++			"ownerName":               "test-owner",
++			"runnerScaleSet":          map[string]any{"id": id, "name": name},
++			"messageQueueUrl":         h.srv.URL + "/queue/" + name,
++			"messageQueueAccessToken": fakeJWT(time.Now().Add(time.Hour)),
++			"statistics": map[string]any{
++				"totalAvailableJobs": 0,
++				"totalAssignedJobs":  seedAssigned,
++				"totalRunningJobs":   seedRunning,
++			},
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(session)
++		return
++	}
++	if r.Method == http.MethodDelete {
++		w.WriteHeader(http.StatusNoContent)
++		return
++	}
++	w.WriteHeader(http.StatusNotFound)
++}
++
++func (h *brokerHarness) handleQueue(w http.ResponseWriter, r *http.Request) {
++	name := strings.TrimPrefix(r.URL.Path, "/queue/")
++	if r.Method == http.MethodDelete {
++		w.WriteHeader(http.StatusNoContent)
++		return
++	}
++	if r.Method != http.MethodGet {
++		w.WriteHeader(http.StatusMethodNotAllowed)
++		return
++	}
++
++	h.mux.Lock()
++	entry, scripted := h.script[name]
++	header := r.Header.Get("X-ScaleSetMaxCapacity")
++	capVal := uint(0)
++	if _, err := fmt.Sscanf(header, "%d", &capVal); err == nil {
++		h.headers[name] = append(h.headers[name], capVal)
++	}
++	h.pollCount[name]++
++	h.mux.Unlock()
++
++	// A small delay keeps the listener's loop from hot-spinning; the
++	// broker's real hold is 50 seconds, irrelevant here.
++	time.Sleep(10 * time.Millisecond)
++
++	if !scripted || entry.nilMessage {
++		w.WriteHeader(http.StatusAccepted)
++		return
++	}
++
++	h.mux.Lock()
++	h.messageSent[name]++
++	messageID := h.messageSent[name]
++	h.mux.Unlock()
++
++	message := params.RunnerScaleSetMessage{
++		MessageID:   messageID,
++		MessageType: string(params.MessageTypeRunnerScaleSetJobMessages),
++		Body:        "[]",
++		Statistics: &params.RunnerScaleSetStatistic{
++			TotalAvailableJobs: entry.available,
++			TotalAssignedJobs:  entry.assigned,
++			TotalRunningJobs:   entry.running,
++		},
++	}
++	w.Header().Set("Content-Type", "application/json")
++	_ = json.NewEncoder(w).Encode(message)
++}
++
++func (h *brokerHarness) setScript(name string, entry brokerScriptEntry) {
++	h.mux.Lock()
++	defer h.mux.Unlock()
++	h.script[name] = entry
++}
++
++func (h *brokerHarness) lastHeader(name string) (uint, bool) {
++	h.mux.Lock()
++	defer h.mux.Unlock()
++	values := h.headers[name]
++	if len(values) == 0 {
++		return 0, false
++	}
++	return values[len(values)-1], true
++}
++
++func (h *brokerHarness) requireHeaderEventually(name string, want uint, what string) {
++	h.t.Helper()
++	require.Eventually(h.t, func() bool {
++		got, ok := h.lastHeader(name)
++		return ok && got == want
++	}, 20*time.Second, 50*time.Millisecond,
++		"%s: waiting for %s to advertise %d", what, name, want)
++}
++
++// requireHeaderStays fails if the set's header leaves the wanted value
++// within the window: the regression proof that an update without tags must
++// not open the set.
++func (h *brokerHarness) requireHeaderStays(name string, want uint, window time.Duration, what string) {
++	h.t.Helper()
++	deadline := time.Now().Add(window)
++	for time.Now().Before(deadline) {
++		got, ok := h.lastHeader(name)
++		if ok {
++			require.Equal(h.t, want, got, "%s: %s must keep advertising %d", what, name, want)
++		}
++		time.Sleep(25 * time.Millisecond)
++	}
++}
++
++func tieredTestScaleSet(id uint, scaleSetID int, orgID, name string, maxRunners uint, tags []params.Tag) params.ScaleSet {
++	return params.ScaleSet{
++		ID:         id,
++		ScaleSetID: scaleSetID,
++		OrgID:      orgID,
++		Name:       name,
++		Enabled:    true,
++		MaxRunners: maxRunners,
++		Tags:       tags,
++	}
++}
++
++func TestTieredOrderThroughListenerAndWorker(t *testing.T) {
++	orgID := "test-org-id"
++	harness := newBrokerHarness(t)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	// One mock github client per entity: the worker's own GetScaleSetClient
++	// path picks it out of the cache and builds the real scale set client
++	// on top, pointed at the harness.
++	ghCli := ghMocks.NewGithubClient(t)
++	entity := params.ForgeEntity{ID: orgID, EntityType: params.ForgeEntityTypeOrganization}
++	ghCli.On("GetEntity").Return(entity).Maybe()
++	baseURL, err := url.Parse(harness.srv.URL)
++	require.NoError(t, err)
++	ghCli.On("GithubBaseURL").Return(baseURL).Maybe()
++	expiry := time.Now().Add(time.Hour)
++	tokenString := "test-registration-token"
++	ghCli.On("CreateEntityRegistrationToken", mock.Anything).Return(
++		&github.RegistrationToken{Token: &tokenString, ExpiresAt: &github.Timestamp{Time: expiry}}, nil, nil).Maybe()
++	cache.SetGithubClient(orgID, ghCli)
++
++	oracle := NewTierOracle([]config.CapacityTier{
++		{
++			Name:  "large",
++			Tiers: [][]string{{"fast-org"}, {"overflow-org"}},
++		},
++	})
++	require.NotNil(t, oracle)
++
++	tags := []params.Tag{{Name: "self-hosted"}, {Name: "linux"}}
++	fastSet := tieredTestScaleSet(1, 11, orgID, "fast-org", 3, tags)
++	overflowSet := tieredTestScaleSet(2, 22, orgID, "overflow-org", 4, tags)
++
++	newWorker := func(scaleSet params.ScaleSet) *Worker {
++		store := dbMocks.NewStore(t)
++		store.On("SetScaleSetLastMessageID", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
++		store.On("SetScaleSetDesiredRunnerCount", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
++		return &Worker{
++			ctx:            ctx,
++			store:          store,
++			scaleSet:       scaleSet,
++			entity:         entity,
++			controllerInfo: params.ControllerInfo{ControllerID: uuid.New()},
++			runners:        map[string]params.Instance{},
++			tierOracle:     oracle,
++		}
++	}
++
++	fastWorker := newWorker(fastSet)
++	overflowWorker := newWorker(overflowSet)
++
++	// The listeners are built exactly the way the scaleset worker builds
++	// them in production.
++	// The capacity preference policy is nil here: nothing is configured in
++	// its file, and its methods are nil-safe throughout the listener.
++	fastListener := newListener(ctx, fastWorker, nil, oracle)
++	overflowListener := newListener(ctx, overflowWorker, nil, oracle)
++	fastWorker.listener = fastListener
++	overflowWorker.listener = overflowListener
++	require.NoError(t, fastListener.Start())
++	require.NoError(t, overflowListener.Start())
++	defer fastListener.Stop()     //nolint:errcheck // test cleanup
++	defer overflowListener.Stop() //nolint:errcheck // test cleanup
++
++	// Phase 1: empty polls everywhere. fast-org's seeded session
++	// statistics say it is full, so the overflow advertises its full
++	// maximum; with the pre-fix behavior a full set would have counted as
++	// free here and closed the overflow.
++	harness.requireHeaderEventually("overflow-org", 4, "no figures anywhere")
++	harness.requireHeaderEventually("fast-org", 3, "fast-org always open")
++
++	// Phase 2: fast-org's first statistics arrive in a message: one job
++	// assigned, one running. The free place closes the overflow; it
++	// advertises its own assigned jobs, zero here.
++	harness.setScript("fast-org", brokerScriptEntry{assigned: 1, running: 1})
++	harness.requireHeaderEventually("overflow-org", 0, "free place in fast-org")
++	harness.requireHeaderStays("fast-org", 3, 500*time.Millisecond, "earliest tier")
++
++	// Phase 3: the worker's own update path, with the reload shape the
++	// database sends after a message: same set but no tags. The order
++	// must survive it exactly.
++	tagless := overflowSet
++	tagless.Tags = nil
++	overflowWorker.handleScaleSetEvent(dbCommon.ChangePayload{
++		Operation: dbCommon.UpdateOperation,
++		Payload:   tagless,
++	})
++	taglessFast := fastSet
++	taglessFast.Tags = nil
++	fastWorker.handleScaleSetEvent(dbCommon.ChangePayload{
++		Operation: dbCommon.UpdateOperation,
++		Payload:   taglessFast,
++	})
++	harness.requireHeaderStays("overflow-org", 0, time.Second, "tagless update must not reopen the overflow")
++
++	// Phase 4: fast-org fills up. The overflow opens fully again.
++	harness.setScript("fast-org", brokerScriptEntry{assigned: 3, running: 3})
++	harness.requireHeaderEventually("overflow-org", 4, "fast-org full")
++}
+diff --git a/workers/scaleset/scaleset.go b/workers/scaleset/scaleset.go
+index f3293e38..3fc1acfa 100644
+--- a/workers/scaleset/scaleset.go
++++ b/workers/scaleset/scaleset.go
+@@ -97,8 +97,9 @@ type Worker struct {
+ 	// ghost entries.
+ 	eventQueue *workersCommon.UnboundedChan[dbCommon.ChangePayload]
+ 
+-	listener *scaleSetListener
+-	capacity *capacityPolicy
++	listener   *scaleSetListener
++	capacity   *capacityPolicy
++	tierOracle *TierOracle
+ 
+ 	mux     sync.Mutex
+ 	running bool
+@@ -365,7 +366,7 @@ func (w *Worker) Start() (err error) {
+ 	}()
+ 
+ 	slog.DebugContext(w.ctx, "creating scale set listener")
+-	listener := newListener(w.ctx, w, w.capacity)
++	listener := newListener(w.ctx, w, w.capacity, w.tierOracle)
+ 
+ 	w.listener = listener
+ 	w.consumer = consumer
+diff --git a/workers/scaleset/scaleset_listener.go b/workers/scaleset/scaleset_listener.go
+index fb3a7185..0f8d9524 100644
+--- a/workers/scaleset/scaleset_listener.go
++++ b/workers/scaleset/scaleset_listener.go
+@@ -36,7 +36,7 @@ var closed = make(chan struct{})
+ 
+ func init() { close(closed) }
+ 
+-func newListener(ctx context.Context, scaleSetHelper scaleSetHelper, capacity *capacityPolicy) *scaleSetListener {
++func newListener(ctx context.Context, scaleSetHelper scaleSetHelper, capacity *capacityPolicy, tierOracle *TierOracle) *scaleSetListener {
+ 	ctx = garmUtil.WithSlogContext(
+ 		ctx,
+ 		slog.Any("sub_worker", "scaleset-listener"),
+@@ -45,6 +45,7 @@ func newListener(ctx context.Context, scaleSetHelper scaleSetHelper, capacity *c
+ 		ctx:            ctx,
+ 		scaleSetHelper: scaleSetHelper,
+ 		capacity:       capacity,
++		tierOracle:     tierOracle,
+ 		lastMessageID:  scaleSetHelper.GetScaleSet().LastMessageID,
+ 	}
+ }
+@@ -63,8 +64,19 @@ type scaleSetListener struct {
+ 
+ 	scaleSetHelper scaleSetHelper
+ 	capacity       *capacityPolicy
++	tierOracle     *TierOracle
+ 	messageSession *scalesets.MessageSession
+ 
++	// lastAdvertised is the capacity the previous poll sent, for the
++	// transition log line; lastAvailable/lastAssigned/lastRunning are the
++	// broker statistics of the last message that carried any.
++	lastAdvertised   uint
++	advertisedLogged bool
++	lastAvailable    int
++	lastAssigned     int
++	lastRunning      int
++	hasCounts        bool
++
+ 	mux        sync.Mutex
+ 	running    atomic.Bool
+ 	quit       chan struct{}
+@@ -108,6 +120,17 @@ func (l *scaleSetListener) Start() error {
+ 	l.quit = make(chan struct{})
+ 	l.running.Store(true)
+ 	l.capacity.observe(scaleSet.ID, session.InitialStatistics())
++	// The session creation answer carries a statistics snapshot when the
++	// broker has one. Seeding it matters most after a restart: without
++	// figures a set starts at zero assigned jobs, and a full preferred set
++	// would look free until its first message.
++	if stats := session.InitialStatistics(); stats != nil {
++		l.noteStatistics(stats)
++		if l.tierOracle != nil {
++			l.tierOracle.Report(scaleSet.Name, scaleSet.Enabled, scaleSet.MaxRunners,
++				stats.TotalAssignedJobs, stats.TotalRunningJobs, true)
++		}
++	}
+ 	l.loopExited = make(chan struct{})
+ 	go l.loop()
+ 
+@@ -155,6 +178,30 @@ func (l *scaleSetListener) IsRunning() bool {
+ 	return l.running.Load()
+ }
+ 
++// noteStatistics records the broker counts of the newest statistics-bearing
++// answer. The fields it writes belong to the listener's lifecycle: they are
++// written in Start before the loop goroutine exists and afterwards inside
++// that goroutine only, so they need no locking of their own.
++func (l *scaleSetListener) noteStatistics(stats *params.RunnerScaleSetStatistic) {
++	if stats.TotalAvailableJobs != l.lastAvailable && l.advertisedLogged && l.lastAdvertised == 0 && l.hasCounts {
++		// The measurement this line serves: whether the broker still counts
++		// a waiting job for a set that reports zero. It fires for every
++		// change while the set reports zero, so the answer is visible in
++		// either direction.
++		slog.InfoContext(l.ctx, "broker statistics changed while reporting zero",
++			"scale_set", l.scaleSetHelper.GetScaleSet().Name,
++			"total_available", stats.TotalAvailableJobs,
++			"total_assigned", stats.TotalAssignedJobs,
++			"total_running", stats.TotalRunningJobs,
++			"previous_available", l.lastAvailable,
++			"advertised_capacity", l.lastAdvertised)
++	}
++	l.lastAvailable = stats.TotalAvailableJobs
++	l.lastAssigned = stats.TotalAssignedJobs
++	l.lastRunning = stats.TotalRunningJobs
++	l.hasCounts = true
++}
++
+ // scaleSetIDLabel returns the database ID of the scale set as a string, for
+ // use as the "id" metric label. It matches the "id" label on the other
+ // garm_scaleset_* metrics.
+@@ -307,7 +354,27 @@ func (l *scaleSetListener) loop() {
+ 				if !suppressionAllowed {
+ 					return set.MaxRunners, nil
+ 				}
+-				return l.capacity.advertisement(set.ID, set.Name, set.MaxRunners)
++				capacity, changed := l.capacity.advertisement(set.ID, set.Name, set.MaxRunners)
++				if l.tierOracle == nil {
++					return capacity, changed
++				}
++				tiered, reason := l.tierOracle.AdvertisedCapacity(set.Name, set.MaxRunners)
++				if tiered < capacity {
++					capacity = tiered
++				}
++				if !l.advertisedLogged || capacity != l.lastAdvertised {
++					slog.InfoContext(l.ctx, "scale set advertised capacity",
++						"scale_set", set.Name,
++						"advertised_capacity", capacity,
++						"max_runners", set.MaxRunners,
++						"reason", reason,
++						"total_available", l.lastAvailable,
++						"total_assigned", l.lastAssigned,
++						"total_running", l.lastRunning)
++					l.lastAdvertised = capacity
++					l.advertisedLogged = true
++				}
++				return capacity, changed
+ 			}
+ 			msg, limit, err := pollWithCapacity(l.listenerCtx, advertisement,
+ 				func(ctx context.Context, capacity uint) (params.RunnerScaleSetMessage, error) {
+@@ -355,6 +422,19 @@ func (l *scaleSetListener) loop() {
+ 			// Empty polls also prove the listener is alive; the broker holds
+ 			// the long poll for ~50s before returning a nil message.
+ 			metrics.ScaleSetListenerLastSuccess.WithLabelValues(l.scaleSetIDLabel()).SetToCurrentTime()
++			// Every successful poll, empty or not, proves this listener is
++			// answering; statistics travel only with messages.
++			var tierAssigned, tierRunning int
++			tierHasStats := false
++			if !msg.IsNil() && msg.Statistics != nil {
++				tierAssigned = msg.Statistics.TotalAssignedJobs
++				tierRunning = msg.Statistics.TotalRunningJobs
++				tierHasStats = true
++				l.noteStatistics(msg.Statistics)
++			}
++			if l.tierOracle != nil {
++				l.tierOracle.Report(set.Name, set.Enabled, set.MaxRunners, tierAssigned, tierRunning, tierHasStats)
++			}
+ 			if !msg.IsNil() {
+ 				l.observeCapacity(set.ID, msg.Statistics)
+ 				// Longpoll returns after 50 seconds. If no message arrives during that interval
+diff --git a/workers/scaleset/tiers.go b/workers/scaleset/tiers.go
+new file mode 100644
+index 00000000..19bfbc27
+--- /dev/null
++++ b/workers/scaleset/tiers.go
+@@ -0,0 +1,305 @@
++// Copyright 2025 Cloudbase Solutions SRL
++//
++//	Licensed under the Apache License, Version 2.0 (the "License");
++//	you may not use this file except in compliance with the License.
++//	You may obtain a copy of the License at
++//
++//	     http://www.apache.org/licenses/LICENSE-2.0
++//
++//	Unless required by applicable law or agreed to in writing, software
++//	distributed under the License is distributed on an "AS IS" BASIS,
++//	WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//	See the License for the specific language governing permissions and
++//	limitations under the License.
++package scaleset
++
++import (
++	"fmt"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/cloudbase/garm/config"
++)
++
++// listenerFreshness is how long a listener's last successful poll stays
++// meaningful. The broker holds a long poll for up to ~50 seconds, so a
++// listener silent for two full poll cycles is not answering.
++const listenerFreshness = 120 * time.Second
++
++// defaultNoTakerSeconds is the deadlock escape: after this long with a job
++// assigned and no runner taking it, every tier of the class opens.
++const defaultNoTakerSeconds = 60
++
++// The reasons a set opens or closes, in one place. They end up in the
++// listener's info log line every time a set's advertised capacity changes,
++// so the log alone shows whether the order is working and why.
++const (
++	// reasonNotTiered is a set no configured class lists: it always
++	// advertises its full maximum, exactly as without the feature.
++	reasonNotTiered = "not in any tier"
++	// reasonEarliestTier is a set in the earliest tier of its class.
++	reasonEarliestTier = "earliest tier"
++	// reasonFreePlaceEarlier closes a later tier: an earlier tier can
++	// still take jobs, so the set advertises only its assigned jobs.
++	reasonFreePlaceEarlier = "free place in earlier tier"
++	// reasonNoTaker opens every tier: a job has been assigned without a
++	// runner taking it for longer than the class's no-taker seconds.
++	reasonNoTaker = "job without a taker"
++	// reasonInterval opens a soft-closed set for one poll each time its
++	// configured interval has passed, so jobs only it can take get a
++	// chance to be assigned.
++	reasonInterval = "interval"
++)
++
++// reasonEarlierState is the state one earlier-tier set was found in during
++// the free-place scan; the opening reason is built from these.
++func reasonEarlierState(name, state string) string {
++	return fmt.Sprintf("%s %s", name, state)
++}
++
++const (
++	earlierFull      = "full"
++	earlierClosed    = "closed"
++	earlierSilent    = "silent"
++	earlierNoFigures = "no figures yet"
++)
++
++// tierSetState is the oracle's view of one scale set, fed by its listener
++// after every poll.
++type tierSetState struct {
++	enabled    bool
++	lastPoll   time.Time
++	maxRunners uint
++	// hasFigures is false until the first broker statistics arrive, from
++	// the session creation answer or from a message. A set without figures
++	// must not hold a later tier closed: it may be full, nobody knows.
++	hasFigures    bool
++	totalAssigned int
++	totalRunning  int
++	// waitingSince is when this set's assigned-but-not-running count
++	// first became positive in the current unbroken stretch; the zero
++	// time means nothing is waiting.
++	waitingSince time.Time
++	// lastIntervalOpen is when this set last opened for one poll through
++	// its interval. Seeded at state creation so the count runs per set
++	// from its listener's start, never from the clock.
++	lastIntervalOpen time.Time
++}
++
++// TierOracle decides what capacity each scale set in a tiered class
++// advertises to the GitHub broker on its long poll. It exists so that a
++// later overflow tier does not draw jobs while an earlier tier still has a
++// free place. Classes are exactly the scale sets listed in their tiers:
++// nothing is ever guessed from a name, and labels play no part. Every input
++// comes from the listeners themselves; the database is never read here, and
++// MaxRunners in the database is never written.
++type TierOracle struct {
++	mux sync.Mutex
++	// classes in configuration order; classOf maps a listed scale set name
++	// to its class. A name in two classes is a configuration error, so the
++	// map is unambiguous.
++	classes []*oracleClass
++	classOf map[string]*oracleClass
++	now     func() time.Time
++}
++
++type oracleClass struct {
++	name      string
++	tiers     [][]string // ordered, earliest first
++	tierOf    map[string]int
++	openEvery map[string]time.Duration
++	noTaker   time.Duration
++	sets      map[string]*tierSetState
++}
++
++// NewTierOracle builds the oracle from configuration. A nil or empty class
++// list yields a nil oracle: every listener then advertises exactly what it
++// advertises today, bit for bit.
++func NewTierOracle(classes []config.CapacityTier) *TierOracle {
++	if len(classes) == 0 {
++		return nil
++	}
++	oracle := &TierOracle{
++		classOf: map[string]*oracleClass{},
++		now:     time.Now,
++	}
++	for _, class := range classes {
++		built := &oracleClass{
++			name:      class.Name,
++			tiers:     class.Tiers,
++			tierOf:    map[string]int{},
++			openEvery: map[string]time.Duration{},
++			noTaker:   time.Duration(class.NoTakerSeconds) * time.Second,
++			sets:      map[string]*tierSetState{},
++		}
++		if built.noTaker == 0 {
++			built.noTaker = defaultNoTakerSeconds * time.Second
++		}
++		for tier, names := range class.Tiers {
++			for _, name := range names {
++				built.tierOf[name] = tier
++				oracle.classOf[name] = built
++			}
++		}
++		for name, seconds := range class.OpenEvery {
++			if seconds > 0 {
++				built.openEvery[name] = time.Duration(seconds) * time.Second
++			}
++		}
++		oracle.classes = append(oracle.classes, built)
++	}
++	return oracle
++}
++
++// ConfiguredNames returns every scale set name the configuration lists, for
++// the startup warning about names no existing scale set matches.
++func (o *TierOracle) ConfiguredNames() []string {
++	if o == nil {
++		return nil
++	}
++	names := make([]string, 0, len(o.classOf))
++	for name := range o.classOf {
++		names = append(names, name)
++	}
++	return names
++}
++
++func (o *TierOracle) stateLocked(class *oracleClass, name string) *tierSetState {
++	state, ok := class.sets[name]
++	if !ok {
++		state = &tierSetState{lastIntervalOpen: o.now()}
++		class.sets[name] = state
++	}
++	return state
++}
++
++// Report feeds one listener's freshest knowledge into the oracle: the set's
++// enabled flag, its maximum, and the broker statistics of the last message
++// or of the session creation answer. A poll without a message carries no
++// new statistics and passes hasStatistics false. Every successful poll,
++// empty or not, proves the listener is answering.
++func (o *TierOracle) Report(name string, enabled bool, maxRunners uint, totalAssigned, totalRunning int, hasStatistics bool) {
++	if o == nil {
++		return
++	}
++	class := o.classOf[name]
++	if class == nil {
++		return
++	}
++	now := o.now()
++	o.mux.Lock()
++	defer o.mux.Unlock()
++	state := o.stateLocked(class, name)
++	state.enabled = enabled
++	state.lastPoll = now
++	state.maxRunners = maxRunners
++	if hasStatistics {
++		state.hasFigures = true
++		state.totalAssigned = totalAssigned
++		state.totalRunning = totalRunning
++	}
++	if state.totalAssigned > state.totalRunning {
++		if state.waitingSince.IsZero() {
++			state.waitingSince = now
++		}
++	} else {
++		state.waitingSince = time.Time{}
++	}
++}
++
++// AdvertisedCapacity returns the number the listener must send as
++// X-ScaleSetMaxCapacity on its next poll for the named set, and the reason
++// for it in one of the constants above, for the transition log line.
++//
++//   - A set no class lists, and a set in the earliest tier of its class,
++//     advertise maxRunners (fail open).
++//   - A set in a later tier advertises only its assigned jobs as long as
++//     an earlier tier still has a free place: enabled, answering within two
++//     poll cycles, holding figures, and holding fewer assigned jobs than
++//     its maximum. The assigned count covers running plus waiting jobs, so
++//     a runner still starting is already counted.
++//   - Once every earlier tier is full, closed, silent or without figures,
++//     the set advertises its full maxRunners.
++//   - Escape from deadlock: if any enabled and answering set in the class
++//     has a job assigned without a runner taking it for longer than the
++//     class's no-taker seconds, every tier advertises its full maxRunners.
++//   - A set with open_every configured opens for one poll each time the
++//     interval has passed even while an earlier tier has a free place.
++func (o *TierOracle) AdvertisedCapacity(name string, maxRunners uint) (uint, string) {
++	if o == nil {
++		return maxRunners, reasonNotTiered
++	}
++	class := o.classOf[name]
++	if class == nil {
++		return maxRunners, reasonNotTiered
++	}
++	tier := class.tierOf[name]
++	now := o.now()
++	o.mux.Lock()
++	defer o.mux.Unlock()
++
++	// The deadlock escape outranks every other consideration. Only a set
++	// that is enabled and still answering can hold a rescuable job: a dead
++	// or closed set opens the later tiers through the scan already, and
++	// its frozen statistics must not fire the escape forever.
++	for setName := range class.sets {
++		state := class.sets[setName]
++		if !state.enabled || now.Sub(state.lastPoll) > listenerFreshness {
++			continue
++		}
++		if !state.waitingSince.IsZero() && now.Sub(state.waitingSince) > class.noTaker {
++			return maxRunners, fmt.Sprintf("%s in %s", reasonNoTaker, setName)
++		}
++	}
++
++	if tier == 0 {
++		return maxRunners, reasonEarliestTier
++	}
++
++	// Scan the earlier tiers in order, sets in configuration order, so the
++	// reason is deterministic when several states apply at once.
++	var states []string
++	freePlace := ""
++scan:
++	for earlier := 0; earlier < tier; earlier++ {
++		for _, setName := range class.tiers[earlier] {
++			state, known := class.sets[setName]
++			switch {
++			case !known || !state.enabled:
++				states = append(states, reasonEarlierState(setName, earlierClosed))
++			case now.Sub(state.lastPoll) > listenerFreshness:
++				states = append(states, reasonEarlierState(setName, earlierSilent))
++			case !state.hasFigures:
++				states = append(states, reasonEarlierState(setName, earlierNoFigures))
++			case uint(state.totalAssigned) < state.maxRunners:
++				freePlace = setName
++				break scan
++			default:
++				states = append(states, reasonEarlierState(setName, earlierFull))
++			}
++		}
++	}
++	if freePlace == "" {
++		return maxRunners, "earlier tiers: " + strings.Join(states, ", ")
++	}
++
++	// An earlier tier can still take jobs. The interval opening is the one
++	// exception: one poll at full maximum each time it has passed.
++	if interval, ok := class.openEvery[name]; ok {
++		self := o.stateLocked(class, name)
++		if now.Sub(self.lastIntervalOpen) >= interval {
++			self.lastIntervalOpen = now
++			return maxRunners, reasonInterval
++		}
++	}
++
++	self := o.stateLocked(class, name)
++	advertise := uint(self.totalAssigned)
++	if !self.hasFigures {
++		advertise = 0
++	} else if advertise > maxRunners {
++		advertise = maxRunners
++	}
++	return advertise, fmt.Sprintf("%s (%s)", reasonFreePlaceEarlier, freePlace)
++}
+diff --git a/workers/scaleset/tiers_test.go b/workers/scaleset/tiers_test.go
+new file mode 100644
+index 00000000..f1f68cf1
+--- /dev/null
++++ b/workers/scaleset/tiers_test.go
+@@ -0,0 +1,367 @@
++// Copyright 2025 Cloudbase Solutions SRL
++//
++//	Licensed under the Apache License, Version 2.0 (the "License");
++//	you may not use this file except in compliance with the License.
++//	You may obtain a copy of the License at
++//
++//	     http://www.apache.org/licenses/LICENSE-2.0
++//
++//	Unless required by applicable law or agreed to in writing, software
++//	distributed under the License is distributed on an "AS IS" BASIS,
++//	WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++//	See the License for the specific language governing permissions and
++//	limitations under the License.
++package scaleset
++
++import (
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/cloudbase/garm/config"
++)
++
++// The test topology mirrors a four-tier overflow order with generic names:
++// an early fast tier, a second tier, a third tier of two equivalent sets,
++// and a late overflow tier. A second class covers a different runner size.
++func testClasses() []config.CapacityTier {
++	return []config.CapacityTier{
++		{
++			Name: "large",
++			Tiers: [][]string{
++				{"fast-org"},
++				{"second-org"},
++				{"office-a-org", "office-b-org"},
++				{"overflow-org"},
++			},
++		},
++		{
++			Name: "small",
++			Tiers: [][]string{
++				{"fast-small"},
++				{"second-small"},
++			},
++		},
++	}
++}
++
++func oracleWithClock(classes []config.CapacityTier) (*TierOracle, *time.Time) {
++	oracle := NewTierOracle(classes)
++	if oracle == nil {
++		return nil, nil
++	}
++	fakeNow := time.Now()
++	oracle.now = func() time.Time { return fakeNow }
++	return oracle, &fakeNow
++}
++
++func advertise(t *testing.T, oracle *TierOracle, name string, maxRunners uint) uint {
++	t.Helper()
++	advertised, _ := oracle.AdvertisedCapacity(name, maxRunners)
++	return advertised
++}
++
++func TestUnconfiguredOracleIsNil(t *testing.T) {
++	if oracle := NewTierOracle(nil); oracle != nil {
++		t.Fatal("an empty class list must yield a nil oracle: exact-today behavior")
++	}
++}
++
++func TestUnlistedSetAdvertisesFullMaximum(t *testing.T) {
++	oracle, _ := oracleWithClock(testClasses())
++	got := advertise(t, oracle, "never-configured", 5)
++	if got != 5 {
++		t.Fatalf("unlisted set must fail open, got %d", got)
++	}
++}
++
++func TestLaterTierSoftClosesWhileEarlierTierHasAFreePlace(t *testing.T) {
++	oracle, _ := oracleWithClock(testClasses())
++	oracle.Report("fast-org", true, 3, 1, 1, true)
++	oracle.Report("overflow-org", true, 4, 1, 1, true)
++
++	got := advertise(t, oracle, "overflow-org", 4)
++	if got != 1 {
++		t.Fatalf("soft-closed set advertises its assigned jobs, got %d", got)
++	}
++}
++
++func TestSoftCloseCountsWaitingJobsNotOnlyRunning(t *testing.T) {
++	oracle, _ := oracleWithClock(testClasses())
++	oracle.Report("fast-org", true, 3, 1, 1, true)
++	// Two assigned, none running yet: both are starting. Reporting the
++	// running count here would report zero and invite more assignments
++	// exactly while the runners are booting.
++	oracle.Report("overflow-org", true, 4, 2, 0, true)
++
++	got := advertise(t, oracle, "overflow-org", 4)
++	if got != 2 {
++		t.Fatalf("soft-closed set must advertise assigned, not running, got %d", got)
++	}
++}
++
++func TestSoftCloseReportsZeroOnAnIdleSet(t *testing.T) {
++	oracle, _ := oracleWithClock(testClasses())
++	oracle.Report("fast-org", true, 3, 0, 0, true)
++	oracle.Report("overflow-org", true, 4, 0, 0, true)
++
++	got := advertise(t, oracle, "overflow-org", 4)
++	if got != 0 {
++		t.Fatalf("idle soft-closed set must advertise exactly 0, got %d", got)
++	}
++}
++
++func TestLaterTierOpensWhenEarlierTiersAreFull(t *testing.T) {
++	oracle, _ := oracleWithClock(testClasses())
++	oracle.Report("fast-org", true, 3, 3, 3, true)
++	oracle.Report("second-org", true, 12, 12, 12, true)
++	oracle.Report("office-a-org", true, 2, 2, 2, true)
++	oracle.Report("office-b-org", true, 2, 2, 2, true)
++	oracle.Report("overflow-org", true, 4, 0, 0, true)
++
++	got := advertise(t, oracle, "overflow-org", 4)
++	if got != 4 {
++		t.Fatalf("all earlier tiers full: the overflow must open fully, got %d", got)
++	}
++}
++
++func TestLaterTierOpensWhenAnEarlierTierIsClosed(t *testing.T) {
++	oracle, _ := oracleWithClock(testClasses())
++	oracle.Report("fast-org", false, 3, 1, 1, true) // disabled
++	oracle.Report("second-org", true, 12, 12, 12, true)
++	oracle.Report("office-a-org", true, 2, 2, 2, true)
++	oracle.Report("office-b-org", true, 2, 2, 2, true)
++	oracle.Report("overflow-org", true, 4, 0, 0, true)
++
++	got := advertise(t, oracle, "overflow-org", 4)
++	if got != 4 {
++		t.Fatalf("closed earlier tiers must not hold the overflow closed, got %d", got)
++	}
++}
++
++func TestLaterTierOpensWhenAnEarlierTierStopsAnswering(t *testing.T) {
++	oracle, now := oracleWithClock(testClasses())
++	oracle.Report("fast-org", true, 3, 1, 1, true)
++	oracle.Report("second-org", true, 12, 12, 12, true)
++	oracle.Report("office-a-org", true, 2, 2, 2, true)
++	oracle.Report("office-b-org", true, 2, 2, 2, true)
++	oracle.Report("overflow-org", true, 4, 0, 0, true)
++
++	// fast-org falls silent: its last successful poll ages beyond two
++	// poll cycles while the others keep reporting.
++	*now = now.Add(3 * time.Minute)
++	oracle.Report("second-org", true, 12, 12, 12, true)
++	oracle.Report("office-a-org", true, 2, 2, 2, true)
++	oracle.Report("office-b-org", true, 2, 2, 2, true)
++	oracle.Report("overflow-org", true, 4, 0, 0, true)
++
++	got := advertise(t, oracle, "overflow-org", 4)
++	if got != 4 {
++		t.Fatalf("a silent earlier tier must not hold the overflow closed, got %d", got)
++	}
++}
++
++func TestSetWithoutFiguresDoesNotHoldLaterTiersClosed(t *testing.T) {
++	oracle, _ := oracleWithClock(testClasses())
++	// After a restart the first empty poll proves fast-org answers but
++	// carries no statistics. It may be full; nobody knows. It must not
++	// count as a free place.
++	oracle.Report("fast-org", true, 3, 0, 0, false)
++	oracle.Report("overflow-org", true, 4, 0, 0, true)
++
++	got := advertise(t, oracle, "overflow-org", 4)
++	if got != 4 {
++		t.Fatalf("a set without figures must not hold the overflow closed, got %d", got)
++	}
++}
++
++func TestSeededStatisticsAfterRestartCloseTheOverflowAgain(t *testing.T) {
++	oracle, _ := oracleWithClock(testClasses())
++	oracle.Report("fast-org", true, 3, 0, 0, false)
++	oracle.Report("overflow-org", true, 4, 0, 0, true)
++	if got := advertise(t, oracle, "overflow-org", 4); got != 4 {
++		t.Fatalf("before figures: overflow must be open, got %d", got)
++	}
++
++	// The session creation answer or the first message carries figures:
++	// fast-org has a free place and the overflow closes again.
++	oracle.Report("fast-org", true, 3, 1, 1, true)
++	got := advertise(t, oracle, "overflow-org", 4)
++	if got != 0 {
++		t.Fatalf("with figures showing a free place the overflow must close, got %d", got)
++	}
++}
++
++func TestNoTakerEscapeOpensEveryTier(t *testing.T) {
++	oracle, now := oracleWithClock(testClasses())
++	oracle.Report("fast-org", true, 3, 1, 1, true)
++	oracle.Report("overflow-org", true, 4, 1, 1, true)
++	if got := advertise(t, oracle, "overflow-org", 4); got != 1 {
++		t.Fatalf("soft-closed before the escape, got %d", got)
++	}
++
++	// A job sits assigned to fast-org without a runner taking it. The set
++	// is enabled and answering - a rescuable job. After 60 seconds every
++	// tier opens.
++	oracle.Report("fast-org", true, 3, 2, 1, true)
++	*now = now.Add(61 * time.Second)
++	oracle.Report("fast-org", true, 3, 2, 1, true)
++	oracle.Report("overflow-org", true, 4, 1, 1, true)
++
++	got := advertise(t, oracle, "overflow-org", 4)
++	if got != 4 {
++		t.Fatalf("60 seconds without a taker must open every tier, got %d", got)
++	}
++}
++
++func TestNoTakerEscapeIgnoresDeadSets(t *testing.T) {
++	oracle, now := oracleWithClock(testClasses())
++	oracle.Report("fast-org", true, 3, 2, 1, true) // one waiting
++	oracle.Report("overflow-org", true, 4, 1, 1, true)
++
++	// fast-org dies with a job still waiting in its frozen statistics.
++	// That must not fire the escape forever; it already opens the later
++	// tiers through the silent rule.
++	*now = now.Add(3 * time.Minute)
++	oracle.Report("overflow-org", true, 4, 1, 1, true)
++
++	got := advertise(t, oracle, "overflow-org", 4)
++	if got != 4 {
++		t.Fatalf("silent earlier tier opens the overflow anyway, got %d", got)
++	}
++	_, reason := oracle.AdvertisedCapacity("overflow-org", 4)
++	if strings.Contains(reason, reasonNoTaker) {
++		t.Fatalf("a dead set must not fire the no-taker escape, reason %q", reason)
++	}
++}
++
++func TestNoTakerEscapeResetsWhenTheJobStarts(t *testing.T) {
++	oracle, now := oracleWithClock(testClasses())
++	oracle.Report("fast-org", true, 3, 2, 1, true)
++	*now = now.Add(30 * time.Second)
++	// The runner takes the job before the 60 seconds pass.
++	oracle.Report("fast-org", true, 3, 2, 2, true)
++	*now = now.Add(61 * time.Second)
++	oracle.Report("fast-org", true, 3, 2, 2, true)
++	oracle.Report("overflow-org", true, 4, 1, 1, true)
++
++	got := advertise(t, oracle, "overflow-org", 4)
++	if got != 1 {
++		t.Fatalf("the escape must reset when the job starts, got %d", got)
++	}
++}
++
++func TestClassesStayApart(t *testing.T) {
++	oracle, _ := oracleWithClock(testClasses())
++	// The small class's early tier is full. That must not open the large
++	// overflow, and the large free place must not close second-small.
++	oracle.Report("fast-small", true, 2, 2, 2, true)
++	oracle.Report("fast-org", true, 3, 0, 0, true)
++	oracle.Report("overflow-org", true, 4, 1, 1, true)
++	oracle.Report("second-small", true, 2, 1, 1, true)
++
++	if got := advertise(t, oracle, "overflow-org", 4); got != 1 {
++		t.Fatalf("the large overflow answers to the large class only, got %d", got)
++	}
++	if got := advertise(t, oracle, "second-small", 2); got != 2 {
++		t.Fatalf("fast-small full must open second-small fully, got %d", got)
++	}
++}
++
++func TestIntervalOpensOnePollAndClosesAgain(t *testing.T) {
++	classes := testClasses()
++	classes[0].OpenEvery = map[string]int{"second-org": 300}
++	oracle, now := oracleWithClock(classes)
++	oracle.Report("fast-org", true, 3, 0, 0, true)
++	oracle.Report("second-org", true, 12, 1, 1, true)
++
++	if got := advertise(t, oracle, "second-org", 12); got != 1 {
++		t.Fatalf("soft-closed inside the interval, got %d", got)
++	}
++
++	*now = now.Add(301 * time.Second)
++	oracle.Report("fast-org", true, 3, 0, 0, true)
++	oracle.Report("second-org", true, 12, 1, 1, true)
++
++	opened, reason := oracle.AdvertisedCapacity("second-org", 12)
++	if opened != 12 {
++		t.Fatalf("the interval must open one poll at full maximum, got %d", opened)
++	}
++	if !strings.Contains(reason, reasonInterval) {
++		t.Fatalf("the opening must name the interval reason, got %q", reason)
++	}
++	// The opening is consumed; the very next poll soft-closes again.
++	if got := advertise(t, oracle, "second-org", 12); got != 1 {
++		t.Fatalf("after one open poll the set must close again, got %d", got)
++	}
++}
++
++func TestSetWithoutIntervalNeverOpens(t *testing.T) {
++	oracle, now := oracleWithClock(testClasses())
++	oracle.Report("fast-org", true, 3, 0, 0, true)
++	oracle.Report("overflow-org", true, 4, 1, 1, true)
++
++	*now = now.Add(time.Hour)
++	oracle.Report("fast-org", true, 3, 0, 0, true)
++	oracle.Report("overflow-org", true, 4, 1, 1, true)
++
++	if got := advertise(t, oracle, "overflow-org", 4); got != 1 {
++		t.Fatalf("a set without open_every must never open on an interval, got %d", got)
++	}
++}
++
++// TestRecordedMessageSequence drives the oracle with a sequence of broker
++// answers in the shape the listener actually sees them: empty long polls
++// carrying nothing, and messages carrying statistics. The figures are
++// control data of the test.
++func TestRecordedMessageSequence(t *testing.T) {
++	oracle, now := oracleWithClock(testClasses())
++	type poll struct {
++		name     string
++		max      uint
++		assigned int
++		running  int
++		hasStats bool
++		want     uint
++		advance  time.Duration
++	}
++	sequence := []poll{
++		// Startup: both sets answer their first empty polls. fast-org has
++		// no figures, so the overflow cannot close.
++		{name: "fast-org", max: 3, hasStats: false, advance: 0},
++		{name: "overflow-org", max: 4, hasStats: false, want: 4, advance: 50 * time.Second},
++		// The first message on fast-org: one job assigned and running.
++		// Its figures now hold the overflow closed.
++		{name: "fast-org", max: 3, assigned: 1, running: 1, hasStats: true, advance: 50 * time.Second},
++		{name: "overflow-org", max: 4, hasStats: false, want: 0, advance: 50 * time.Second},
++		// fast-org fills up completely.
++		{name: "fast-org", max: 3, assigned: 3, running: 3, hasStats: true, advance: 50 * time.Second},
++		{name: "overflow-org", max: 4, hasStats: false, want: 4, advance: 50 * time.Second},
++		// Work drains; empty polls again.
++		{name: "fast-org", max: 3, assigned: 1, running: 1, hasStats: true, advance: 50 * time.Second},
++		{name: "overflow-org", max: 4, assigned: 0, running: 0, hasStats: true, want: 0, advance: 50 * time.Second},
++	}
++	for step, p := range sequence {
++		*now = now.Add(p.advance)
++		oracle.Report(p.name, true, p.max, p.assigned, p.running, p.hasStats)
++		if p.name == "overflow-org" {
++			if got := advertise(t, oracle, "overflow-org", 4); got != p.want {
++				t.Fatalf("step %d: overflow advertises %d, want %d", step, got, p.want)
++			}
++		}
++	}
++}
++
++// TestDivergentLabelsDoNotMatter pins cifb's remedy for the label-matching
++// failure: classification uses only the configured tier lists, so two sets
++// whose real label lists differ - one carries extra accelerator or host
++// labels the others lack - are still ordered against each other. The
++// oracle never sees labels at all.
++func TestDivergentLabelsDoNotMatter(t *testing.T) {
++	oracle, _ := oracleWithClock(testClasses())
++	oracle.Report("fast-org", true, 3, 1, 1, true)
++	oracle.Report("overflow-org", true, 4, 1, 1, true)
++	if got := advertise(t, oracle, "overflow-org", 4); got != 1 {
++		t.Fatalf("classification is by tier list alone, got %d", got)
++	}
++}
