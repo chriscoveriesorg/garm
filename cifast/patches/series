@@ -6,4 +6,5 @@
 0007-scaleset-capacity-preference.patch
 0008-fleet-event-outbox.patch
 0009-locking-ident-race.patch
+0010-volume-retirement.patch
 0011-tiered-capacity.patch
