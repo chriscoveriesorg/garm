@@ -442,10 +442,10 @@ index eeee3957..0d657cde 100644
  
 diff --git a/workers/scaleset/listener_tiered_test.go b/workers/scaleset/listener_tiered_test.go
 new file mode 100644
-index 00000000..6e6e3896
+index 00000000..8255ecf7
 --- /dev/null
 +++ b/workers/scaleset/listener_tiered_test.go
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,407 @@
 +// Copyright 2025 Cloudbase Solutions SRL
 +//
 +//	Licensed under the Apache License, Version 2.0 (the "License");
@@ -528,6 +528,14 @@ index 00000000..6e6e3896
 +}
 +
 +func (tieredTestStore) SetScaleSetDesiredRunnerCount(_ context.Context, _ uint, _ int) error {
++	return nil
++}
++
++// AppendScaleSetJobEvents is the fleet event outbox. Nothing downstream of
++// it is under test here; the messages the harness sends exist only to
++// carry statistics. The bare tree this file also compiles in has no such
++// method in the store interface, where this is simply one method more.
++func (tieredTestStore) AppendScaleSetJobEvents(_ context.Context, _ params.ScaleSet, _ int64, _ []params.ScaleSetJobMessage) error {
 +	return nil
 +}
 +

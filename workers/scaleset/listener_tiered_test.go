@@ -83,6 +83,14 @@ func (tieredTestStore) SetScaleSetDesiredRunnerCount(_ context.Context, _ uint, 
 	return nil
 }
 
+// AppendScaleSetJobEvents is the fleet event outbox. Nothing downstream of
+// it is under test here; the messages the harness sends exist only to
+// carry statistics. The bare tree this file also compiles in has no such
+// method in the store interface, where this is simply one method more.
+func (tieredTestStore) AppendScaleSetJobEvents(_ context.Context, _ params.ScaleSet, _ int64, _ []params.ScaleSetJobMessage) error {
+	return nil
+}
+
 func newBrokerHarness(t *testing.T) *brokerHarness {
 	t.Helper()
 	h := &brokerHarness{
