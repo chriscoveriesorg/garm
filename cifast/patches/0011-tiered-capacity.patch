@@ -1050,10 +1050,10 @@ index eeee3957..d781c371 100644
  		// Some error may have occurred when the scale set was first created, so we
 diff --git a/workers/scaleset/listener_tiered_test.go b/workers/scaleset/listener_tiered_test.go
 new file mode 100644
-index 00000000..8364d1a6
+index 00000000..61d1ad99
 --- /dev/null
 +++ b/workers/scaleset/listener_tiered_test.go
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,538 @@
 +// Copyright 2025 Cloudbase Solutions SRL
 +//
 +//	Licensed under the Apache License, Version 2.0 (the "License");
@@ -1114,6 +1114,10 @@ index 00000000..8364d1a6
 +	headers     map[string][]uint
 +	pollCount   map[string]int
 +	messageSent map[string]int64
++	// failNext makes the next n polls of a set fail with a 500, the way a
++	// dropped connection or a broker error reaches the listener: an error
++	// that is neither a cancellation nor an authorization failure.
++	failNext map[string]int
 +}
 +
 +type brokerScriptEntry struct {
@@ -1155,6 +1159,7 @@ index 00000000..8364d1a6
 +		headers:     map[string][]uint{},
 +		pollCount:   map[string]int{},
 +		messageSent: map[string]int64{},
++		failNext:    map[string]int{},
 +	}
 +	mux := http.NewServeMux()
 +	mux.HandleFunc("/actions/runner-registration", h.handleRunnerRegistration)
@@ -1250,11 +1255,20 @@ index 00000000..8364d1a6
 +		h.headers[name] = append(h.headers[name], capVal)
 +	}
 +	h.pollCount[name]++
++	fail := h.failNext[name] > 0
++	if fail {
++		h.failNext[name]--
++	}
 +	h.mux.Unlock()
 +
 +	// A small delay keeps the listener's loop from hot-spinning; the
 +	// broker's real hold is 50 seconds, irrelevant here.
 +	time.Sleep(10 * time.Millisecond)
++
++	if fail {
++		w.WriteHeader(http.StatusInternalServerError)
++		return
++	}
 +
 +	if !scripted || entry.nilMessage {
 +		w.WriteHeader(http.StatusAccepted)
@@ -1284,6 +1298,24 @@ index 00000000..8364d1a6
 +	h.mux.Lock()
 +	defer h.mux.Unlock()
 +	h.script[name] = entry
++}
++
++func (h *brokerHarness) injectFailures(name string, n int) {
++	h.mux.Lock()
++	defer h.mux.Unlock()
++	h.failNext[name] += n
++}
++
++func (h *brokerHarness) countHeadersAt(name string, value uint) int {
++	h.mux.Lock()
++	defer h.mux.Unlock()
++	count := 0
++	for _, got := range h.headers[name] {
++		if got == value {
++			count++
++		}
++	}
++	return count
 +}
 +
 +func (h *brokerHarness) lastHeader(name string) (uint, bool) {
@@ -1459,6 +1491,107 @@ index 00000000..8364d1a6
 +	harness.setScript("fast-org", brokerScriptEntry{assigned: 3, running: 3})
 +	harness.requireHeaderEventually("overflow-org", 4, "fast-org full")
 +}
++
++// TestReducedPollFailureRetriesAndProbes drives cifb's disturbance case
++// through the real listener: a failed poll carrying a reduced number must
++// not switch the order off. One failure and the next poll carries the
++// same reduced number; three failures in a row produce exactly one
++// probing poll at full maximum; after its success the reduced number
++// comes back.
++func TestReducedPollFailureRetriesAndProbes(t *testing.T) {
++	orgID := "test-org-id"
++	harness := newBrokerHarness(t)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	ghCli := ghMocks.NewGithubClient(t)
++	entity := params.ForgeEntity{ID: orgID, EntityType: params.ForgeEntityTypeOrganization}
++	ghCli.On("GetEntity").Return(entity).Maybe()
++	baseURL, err := url.Parse(harness.srv.URL)
++	require.NoError(t, err)
++	ghCli.On("GithubBaseURL").Return(baseURL).Maybe()
++	expiry := time.Now().Add(time.Hour)
++	tokenString := "test-registration-token"
++	ghCli.On("CreateEntityRegistrationToken", mock.Anything).Return(
++		&github.RegistrationToken{Token: &tokenString, ExpiresAt: &github.Timestamp{Time: expiry}}, nil, nil).Maybe()
++	cache.SetGithubClient(orgID, ghCli)
++
++	repoID := "test-repo-id"
++	repoEntity := params.ForgeEntity{ID: repoID, EntityType: params.ForgeEntityTypeRepository}
++	repoCli := ghMocks.NewGithubClient(t)
++	repoCli.On("GetEntity").Return(repoEntity).Maybe()
++	repoCli.On("GithubBaseURL").Return(baseURL).Maybe()
++	repoCli.On("CreateEntityRegistrationToken", mock.Anything).Return(
++		&github.RegistrationToken{Token: &tokenString, ExpiresAt: &github.Timestamp{Time: expiry}}, nil, nil).Maybe()
++	cache.SetGithubClient(repoID, repoCli)
++
++	oracle := NewTierOracle([]config.CapacityTier{
++		{
++			Name:  "large",
++			Tiers: [][]string{{"fast-org"}, {"overflow-org"}},
++		},
++	})
++	require.NotNil(t, oracle)
++
++	tags := []params.Tag{{Name: "self-hosted"}, {Name: "linux"}}
++	fastSet := tieredTestScaleSet(1, 11, orgID, "fast-org", 3, tags)
++	overflowSet := tieredTestRepoScaleSet(2, 22, repoID, "overflow-org", 4, tags)
++
++	// fast-org has one job of three places from the very beginning, so
++	// the overflow is soft-closed at zero for the whole test: every poll
++	// at the overflow's maximum is the probe and nothing else.
++	harness.setScript("fast-org", brokerScriptEntry{assigned: 1, running: 1})
++
++	newWorker := func(scaleSet params.ScaleSet) *Worker {
++		setEntity, err := scaleSet.GetEntity()
++		if err != nil {
++			t.Fatalf("scale set entity: %v", err)
++		}
++		return &Worker{
++			ctx:            ctx,
++			store:          tieredTestStore{},
++			scaleSet:       scaleSet,
++			entity:         setEntity,
++			controllerInfo: params.ControllerInfo{ControllerID: uuid.New()},
++			runners:        map[string]params.Instance{},
++			tierOracle:     oracle,
++		}
++	}
++
++	overflowWorker := newWorker(overflowSet)
++	fastWorker := newWorker(fastSet)
++	fastListener := newListener(ctx, fastWorker, oracle)
++	overflowListener := newListener(ctx, overflowWorker, oracle)
++	overflowListener.reducedRetryPause = 20 * time.Millisecond
++	fastWorker.listener = fastListener
++	overflowWorker.listener = overflowListener
++	require.NoError(t, fastListener.Start())
++	require.NoError(t, overflowListener.Start())
++	defer fastListener.Stop()     //nolint:errcheck // test cleanup
++	defer overflowListener.Stop() //nolint:errcheck // test cleanup
++
++	harness.requireHeaderEventually("overflow-org", 0, "soft-closed before the disturbance")
++
++	// One failed poll: the retry carries the same reduced number, no
++	// probe at the maximum may appear.
++	harness.injectFailures("overflow-org", 1)
++	time.Sleep(200 * time.Millisecond)
++	require.Zero(t, harness.countHeadersAt("overflow-org", 4),
++		"one failed poll must not produce a probe at the maximum")
++	harness.requireHeaderStays("overflow-org", 0, 500*time.Millisecond, "retry after one failure")
++
++	// Three failures in a row: exactly one probing poll at full maximum,
++	// then the order is back.
++	harness.injectFailures("overflow-org", 3)
++	require.Eventually(t, func() bool {
++		return harness.countHeadersAt("overflow-org", 4) == 1
++	}, 10*time.Second, 25*time.Millisecond, "three failures must produce exactly one probe")
++	harness.requireHeaderEventually("overflow-org", 0, "order restored after the successful probe")
++	time.Sleep(400 * time.Millisecond)
++	require.Equal(t, 1, harness.countHeadersAt("overflow-org", 4),
++		"the probe happens once, not on every failure afterwards")
++}
 diff --git a/workers/scaleset/scaleset.go b/workers/scaleset/scaleset.go
 index f3293e38..61ed2e16 100644
 --- a/workers/scaleset/scaleset.go
@@ -1561,10 +1694,10 @@ index 194c41b3..661617bd 100644
  	}
  	return nil
 diff --git a/workers/scaleset/scaleset_listener.go b/workers/scaleset/scaleset_listener.go
-index fb3a7185..b0d5444d 100644
+index fb3a7185..d95dfec7 100644
 --- a/workers/scaleset/scaleset_listener.go
 +++ b/workers/scaleset/scaleset_listener.go
-@@ -36,7 +36,7 @@ var closed = make(chan struct{})
+@@ -36,16 +36,17 @@ var closed = make(chan struct{})
  
  func init() { close(closed) }
  
@@ -1573,23 +1706,32 @@ index fb3a7185..b0d5444d 100644
  	ctx = garmUtil.WithSlogContext(
  		ctx,
  		slog.Any("sub_worker", "scaleset-listener"),
-@@ -44,7 +44,7 @@ func newListener(ctx context.Context, scaleSetHelper scaleSetHelper, capacity *c
+ 	)
  	return &scaleSetListener{
- 		ctx:            ctx,
- 		scaleSetHelper: scaleSetHelper,
+-		ctx:            ctx,
+-		scaleSetHelper: scaleSetHelper,
 -		capacity:       capacity,
-+		tierOracle:     tierOracle,
- 		lastMessageID:  scaleSetHelper.GetScaleSet().LastMessageID,
+-		lastMessageID:  scaleSetHelper.GetScaleSet().LastMessageID,
++		ctx:               ctx,
++		scaleSetHelper:    scaleSetHelper,
++		tierOracle:        tierOracle,
++		lastMessageID:     scaleSetHelper.GetScaleSet().LastMessageID,
++		reducedRetryPause: 5 * time.Second,
  	}
  }
-@@ -62,9 +62,27 @@ type scaleSetListener struct {
+ 
+@@ -62,8 +63,30 @@ type scaleSetListener struct {
  	lastMessageID int64
  
  	scaleSetHelper scaleSetHelper
 -	capacity       *capacityPolicy
 +	tierOracle     *TierOracle
  	messageSession *scalesets.MessageSession
- 
++	// reducedRetryPause is the interruptible pause between the attempts
++	// after a failed reduced poll, so a broken connection cannot run the
++	// loop hot. It is a field only so tests can shrink it.
++	reducedRetryPause time.Duration
++
 +	// lastWired is the capacity the most recent poll carried on the wire,
 +	// tracked whether or not any order is configured: the measurement of
 +	// how the broker treats a set reporting zero depends on it. wiredOnce
@@ -1607,11 +1749,10 @@ index fb3a7185..b0d5444d 100644
 +	lastAssigned     int
 +	lastRunning      int
 +	hasCounts        bool
-+
+ 
  	mux        sync.Mutex
  	running    atomic.Bool
- 	quit       chan struct{}
-@@ -107,7 +125,17 @@ func (l *scaleSetListener) Start() error {
+@@ -107,7 +130,17 @@ func (l *scaleSetListener) Start() error {
  	l.messageSession = session
  	l.quit = make(chan struct{})
  	l.running.Store(true)
@@ -1630,7 +1771,7 @@ index fb3a7185..b0d5444d 100644
  	l.loopExited = make(chan struct{})
  	go l.loop()
  
-@@ -124,7 +152,6 @@ func (l *scaleSetListener) Stop() error {
+@@ -124,7 +157,6 @@ func (l *scaleSetListener) Stop() error {
  	// Stop the long poll and token refresh before attempting remote cleanup.
  	// In particular, Close can otherwise wait for an in-flight refresh.
  	l.cancelFunc()
@@ -1638,7 +1779,7 @@ index fb3a7185..b0d5444d 100644
  	if l.messageSession != nil {
  		slog.DebugContext(l.ctx, "closing message session", "scale_set", l.scaleSetHelper.GetScaleSet().ScaleSetID)
  		if err := l.messageSession.Close(); err != nil {
-@@ -274,12 +301,24 @@ func (l *scaleSetListener) handleSessionMessage(msg params.RunnerScaleSetMessage
+@@ -274,21 +306,39 @@ func (l *scaleSetListener) handleSessionMessage(msg params.RunnerScaleSetMessage
  	}
  }
  
@@ -1668,16 +1809,25 @@ index fb3a7185..b0d5444d 100644
  }
  
  func (l *scaleSetListener) loop() {
-@@ -287,8 +326,6 @@ func (l *scaleSetListener) loop() {
+ 	defer close(l.loopExited)
  	defer l.Stop()
  	retryAfterUnauthorized := false
- 	suppressionAllowed := true
+-	suppressionAllowed := true
 -	var advertised uint
 -	hasAdvertisement := false
++	// reducedFailures counts consecutive failures of polls that carried a
++	// reduced number. A dropped connection must not switch the order off:
++	// the next poll carries the same reduced number again. Only after
++	// three failures in a row does one probing poll go out at full
++	// maximum - the connection question and the capacity question stay
++	// separate - and any successful poll, reduced or not, resets the
++	// count. Before the counter existed, one dropped connection disabled
++	// the order for the rest of the session, and sessions live for days.
++	reducedFailures := 0
  
  	slog.DebugContext(l.ctx, "starting scale set listener loop", "scale_set", l.scaleSetHelper.GetScaleSet().ScaleSetID)
  	for {
-@@ -303,18 +340,52 @@ func (l *scaleSetListener) loop() {
+@@ -303,18 +353,58 @@ func (l *scaleSetListener) loop() {
  			return
  		default:
  			set := l.scaleSetHelper.GetScaleSet()
@@ -1694,15 +1844,16 @@ index fb3a7185..b0d5444d 100644
 +					intervalOpen = true
 +				}
 +			}
++			probeMax := reducedFailures >= 3
  			advertisement := func() (uint, <-chan struct{}) {
 -				if !suppressionAllowed {
-+				if !suppressionAllowed || l.tierOracle == nil {
-+					return set.MaxRunners, nil
-+				}
-+				if intervalOpen {
++				if l.tierOracle == nil {
  					return set.MaxRunners, nil
  				}
 -				return l.capacity.advertisement(set.ID, set.Name, set.MaxRunners)
++				if intervalOpen || probeMax {
++					return set.MaxRunners, nil
++				}
 +				snap := l.tierOracle.Snapshot(set.Name, set.MaxRunners)
 +				return snap.Capacity, snap.Wake
  			}
@@ -1719,8 +1870,13 @@ index fb3a7185..b0d5444d 100644
 +					l.lastWired = capacity
 +					l.wiredOnce = true
 +					if l.tierOracle != nil && (!l.advertisedLogged || capacity != l.lastAdvertised) {
-+						reason := reasonInterval
-+						if !intervalOpen {
++						var reason string
++						switch {
++						case intervalOpen:
++							reason = reasonInterval
++						case probeMax:
++							reason = reasonReducedPollFailed
++						default:
 +							reason = l.tierOracle.Snapshot(set.Name, set.MaxRunners).Reason
 +						}
 +						slog.InfoContext(l.ctx, "scale set advertised capacity",
@@ -1736,15 +1892,34 @@ index fb3a7185..b0d5444d 100644
  					}
  					slog.DebugContext(l.ctx, "getting message", "last_message_id", l.lastMessageID, "advertised_capacity", capacity)
  					return l.messageSession.GetMessage(ctx, l.lastMessageID, capacity)
-@@ -324,7 +395,6 @@ func (l *scaleSetListener) loop() {
+@@ -324,10 +414,19 @@ func (l *scaleSetListener) loop() {
  				continue
  			}
  			if err != nil {
 -				l.observeCapacity(set.ID, nil)
  				if limit < set.MaxRunners && !errors.Is(err, context.Canceled) && !errors.Is(err, runnerErrors.ErrUnauthorized) {
- 					suppressionAllowed = false
- 					slog.WarnContext(l.ctx, "reduced capacity poll failed, restoring maximum for this session", "error", err)
-@@ -355,8 +425,20 @@ func (l *scaleSetListener) loop() {
+-					suppressionAllowed = false
+-					slog.WarnContext(l.ctx, "reduced capacity poll failed, restoring maximum for this session", "error", err)
++					reducedFailures++
++					slog.WarnContext(l.ctx, "reduced capacity poll failed, retrying with the same number",
++						"error", err, "consecutive_failures", reducedFailures)
++					select {
++					case <-l.quit:
++						return
++					case <-l.listenerCtx.Done():
++						return
++					case <-l.ctx.Done():
++						return
++					case <-time.After(l.reducedRetryPause):
++					}
+ 					continue
+ 				}
+ 				if errors.Is(err, runnerErrors.ErrUnauthorized) {
+@@ -352,11 +451,24 @@ func (l *scaleSetListener) loop() {
+ 				return
+ 			}
+ 			retryAfterUnauthorized = false
++			reducedFailures = 0
  			// Empty polls also prove the listener is alive; the broker holds
  			// the long poll for ~50s before returning a nil message.
  			metrics.ScaleSetListenerLastSuccess.WithLabelValues(l.scaleSetIDLabel()).SetToCurrentTime()
@@ -1768,10 +1943,10 @@ index fb3a7185..b0d5444d 100644
  				slog.DebugContext(l.ctx, "handling message", "message_id", msg.MessageID)
 diff --git a/workers/scaleset/tiers.go b/workers/scaleset/tiers.go
 new file mode 100644
-index 00000000..9fccd077
+index 00000000..9a57245f
 --- /dev/null
 +++ b/workers/scaleset/tiers.go
-@@ -0,0 +1,436 @@
+@@ -0,0 +1,441 @@
 +// Copyright 2025 Cloudbase Solutions SRL
 +//
 +//	Licensed under the Apache License, Version 2.0 (the "License");
@@ -1838,6 +2013,10 @@ index 00000000..9fccd077
 +	// reasonRestartHold closes a later tier right after GARM's start,
 +	// before every earlier set has reported at least once.
 +	reasonRestartHold = "restart hold"
++	// reasonReducedPollFailed is the one probing poll at full maximum
++	// after a reduced poll has failed three times in a row; the poll
++	// after it follows the order again.
++	reasonReducedPollFailed = "reduced poll failed 3 times"
 +)
 +
 +// reasonEarlierState is the state one earlier-tier set was found in during
@@ -1878,7 +2057,8 @@ index 00000000..9fccd077
 +// TierSnapshot is one consistent evaluation of what a scale set must
 +// advertise as X-ScaleSetMaxCapacity, taken atomically with the wake
 +// channel that fires on the next report from any listener. It carries no
-+// side effects: callers may evaluate as often as they like, which is what
++// side effects beyond lazily creating the set's bookkeeping entry on
++// first sight: callers may evaluate as often as they like, which is what
 +// the poll cancellation path does.
 +type TierSnapshot struct {
 +	Capacity uint
