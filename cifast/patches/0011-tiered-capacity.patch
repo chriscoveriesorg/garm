@@ -2169,10 +2169,10 @@ index 00000000..9fccd077
 +}
 diff --git a/workers/scaleset/tiers_test.go b/workers/scaleset/tiers_test.go
 new file mode 100644
-index 00000000..881f1bce
+index 00000000..7c7f4b14
 --- /dev/null
 +++ b/workers/scaleset/tiers_test.go
-@@ -0,0 +1,490 @@
+@@ -0,0 +1,497 @@
 +// Copyright 2025 Cloudbase Solutions SRL
 +//
 +//	Licensed under the Apache License, Version 2.0 (the "License");
@@ -2389,9 +2389,16 @@ index 00000000..881f1bce
 +		t.Fatalf("the reason must name the restart hold, got %q", snap.Reason)
 +	}
 +
-+	// fast-org's first report, even an empty poll without statistics,
-+	// ends the hold: the ordinary no-figures rule takes over and opens it.
++	// The hold ends once every earlier set has reported at least once,
++	// even empty polls without statistics: the ordinary no-figures rule
++	// takes over and opens the overflow.
 +	oracle.Report("fast-org", 1, true, 3, 0, 0, false)
++	if got := advertise(t, oracle, "overflow-org", 4); got != 0 {
++		t.Fatalf("one report of four earlier sets cannot end the hold, got %d", got)
++	}
++	oracle.Report("second-org", 2, true, 2, 0, 0, false)
++	oracle.Report("office-a-org", 3, true, 1, 0, 0, false)
++	oracle.Report("office-b-org", 4, true, 1, 0, 0, false)
 +	if got := advertise(t, oracle, "overflow-org", 4); got != 4 {
 +		t.Fatalf("once every earlier set has reported the hold ends, got %d", got)
 +	}
