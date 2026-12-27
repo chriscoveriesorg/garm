@@ -21,8 +21,7 @@ import (
 
 func validTier() CapacityTier {
 	return CapacityTier{
-		Name:   "large",
-		Labels: []string{"self-hosted", "Linux", "X64", "own-ci", "ci-cd", "compile", "rust"},
+		Name: "large",
 		Tiers: [][]string{
 			{"fast-org"},
 			{"second-org"},
@@ -35,20 +34,6 @@ func validTier() CapacityTier {
 func TestCapacityTierValidates(t *testing.T) {
 	t.Parallel()
 	require.NoError(t, validTier().Validate())
-}
-
-func TestCapacityTierRejectsEmptyLabels(t *testing.T) {
-	t.Parallel()
-	tier := validTier()
-	tier.Labels = nil
-	require.Error(t, tier.Validate())
-}
-
-func TestCapacityTierRejectsDuplicateLabels(t *testing.T) {
-	t.Parallel()
-	tier := validTier()
-	tier.Labels = append(tier.Labels, "rust")
-	require.Error(t, tier.Validate())
 }
 
 func TestCapacityTierRejectsEmptyTiers(t *testing.T) {
@@ -72,23 +57,38 @@ func TestCapacityTierRejectsNegativeNoTaker(t *testing.T) {
 	require.Error(t, tier.Validate())
 }
 
-func TestConfigRejectsTwoClassesWithTheSameLabels(t *testing.T) {
-	cfg := getDefaultConfig(t)
-	cfg.CapacityTiers = []CapacityTier{
-		validTier(),
-		{
-			Name:   "large-copy",
-			Labels: []string{"rust", "compile", "ci-cd", "own-ci", "X64", "Linux", "self-hosted"},
-			Tiers:  [][]string{{"other-org"}},
-		},
-	}
-	err := cfg.Validate()
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "same labels")
+func TestCapacityTierRejectsOpenEveryForAnUnlistedSet(t *testing.T) {
+	t.Parallel()
+	tier := validTier()
+	tier.OpenEvery = map[string]int{"never-in-a-tier": 300}
+	require.Error(t, tier.Validate())
 }
 
-func TestConfigWithoutCapacityTiersStaysValid(t *testing.T) {
+func TestCapacityTierRejectsNonpositiveOpenEvery(t *testing.T) {
+	t.Parallel()
+	tier := validTier()
+	tier.OpenEvery = map[string]int{"second-org": 0}
+	require.Error(t, tier.Validate())
+}
+
+func TestCapacityTierAcceptsOpenEveryForAListedSet(t *testing.T) {
+	t.Parallel()
+	tier := validTier()
+	tier.OpenEvery = map[string]int{"second-org": 300}
+	require.NoError(t, tier.Validate())
+}
+
+func TestConfigRejectsASetInTwoClasses(t *testing.T) {
 	cfg := getDefaultConfig(t)
+	second := validTier()
+	second.Name = "small"
+	second.Tiers = [][]string{{"fast-small"}, {"second-small"}}
+	cfg.CapacityTiers = []CapacityTier{validTier(), second}
 	require.NoError(t, cfg.Validate())
-	require.Empty(t, cfg.CapacityTiers)
+
+	clashing := validTier()
+	clashing.Name = "clash"
+	clashing.Tiers = [][]string{{"fast-org"}, {"other"}}
+	cfg.CapacityTiers = []CapacityTier{validTier(), clashing}
+	require.Error(t, cfg.Validate(), "a set in two classes is a configuration error")
 }

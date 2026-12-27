@@ -224,18 +224,23 @@ While GARM supports TLS natively, using a reverse proxy (e.g. nginx) for TLS ter
 
 ## [[capacity_tier]]
 
-Optional, and empty by default. Each `[[capacity_tier]]` section orders the scale sets of one label class into overflow tiers. Without any section GARM behaves exactly as before: every scale set listener advertises its scale set's `max_runners` as `X-ScaleSetMaxCapacity` on every long poll.
+Optional, and empty by default. Each `[[capacity_tier]]` section orders scale sets into overflow tiers. Without any section GARM behaves exactly as before: every scale set listener advertises its scale set's `max_runners` as `X-ScaleSetMaxCapacity` on every long poll.
 
-When classes are configured, a scale set whose labels exactly match a class's `labels` and which is listed in a later tier advertises only the number of jobs it is currently running as long as an earlier tier of the same class still has a free place - is enabled, answering its long poll within two poll cycles, and holding fewer assigned jobs than its maximum. Once every earlier tier is full, closed or not answering, the set advertises its full `max_runners`. The advertised number only gates new assignments; jobs already assigned to a set always run there. `max_runners` in the database is never read or written by this logic beyond what it is today.
+A class is exactly the scale sets listed in its `tiers`: nothing is guessed from a name, and labels play no part in the classification. A scale set name in two classes is a configuration error; a listed name that no existing scale set matches is a warning at startup.
 
-The classification is by the labels a job asks for, never by scale set names in code: tier placement is configured per scale set name, but which class a set belongs to is decided by its labels alone. Scale sets that match no class, or that a class does not list in any tier, fail open and always advertise their full `max_runners`.
+When classes are configured, a set listed in a later tier advertises only the jobs currently assigned to it - running plus waiting, so a runner that is still starting is already counted - as long as an earlier tier still has a free place: enabled, answering its long poll within two poll cycles, holding broker statistics, and holding fewer assigned jobs than its maximum. A set whose statistics have never arrived does not count as a free place, so right after a restart a possibly-full set cannot hold the overflow closed. Once every earlier tier is full, closed, silent or without figures, the set advertises its full `max_runners`. The advertised number only gates new assignments; jobs already assigned to a set always run there. `max_runners` in the database is never read or written by this logic beyond what it is today.
 
-Deadlock escape: if any enabled, answering set in a class has a job assigned without a runner taking it for more than `no_taker_seconds` (default 60), every tier of that class advertises its full `max_runners` until the job starts.
+Scale sets that no class lists fail open and always advertise their full `max_runners`.
+
+Deadlock escape: if any enabled, answering set in a class has a job assigned without a runner taking it for more than `no_taker_seconds` (default 60), every tier of that class advertises its full `max_runners` until the job starts. Sets that are closed or not answering cannot fire the escape; they already open the later tiers through the rules above.
+
+Interval opening: a set with an `open_every` entry opens for one poll at its full `max_runners` each time the interval has passed, even while an earlier tier has a free place, then closes again. This gives jobs that only this set can take a chance to be assigned. A set without an entry never does.
+
+Every change of a set's advertised capacity is logged at info level with the reason and the broker's last job counts.
 
 ```toml
 [[capacity_tier]]
 name = "large"
-labels = ["self-hosted", "Linux", "X64", "own-ci", "ci-cd", "compile", "rust"]
 tiers = [
   ["fast-org"],
   ["second-org"],
@@ -244,9 +249,11 @@ tiers = [
 ]
 # no_taker_seconds = 60
 
+[capacity_tier.open_every]
+second-org = 300
+
 [[capacity_tier]]
 name = "small"
-labels = ["small-job"]
 tiers = [
   ["fast-small"],
   ["second-small"],
@@ -255,10 +262,10 @@ tiers = [
 
 | Option | Default | Description |
 | -------- | --------- | ------------- |
-| `name` | (required) | Documentation name of the class; matching is by `labels` only |
-| `labels` | (required) | Exact label signature of the class's scale sets (their tags, without the system name label) |
+| `name` | (required) | Documentation name of the class |
 | `tiers` | (required) | Scale set names tier by tier, earliest first; every set in one tier is equivalent |
 | `no_taker_seconds` | `60` | How long an assigned job may stay untaken before every tier opens |
+| `open_every` | none | Map of scale set name to seconds: open one poll per interval even while soft-closed |
 
 ## Available providers
 

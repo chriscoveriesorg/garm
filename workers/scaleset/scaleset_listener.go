@@ -46,18 +46,6 @@ func newListener(ctx context.Context, scaleSetHelper scaleSetHelper, tierOracle 
 	}
 }
 
-// tagLabels returns the label signature by which jobs reach this scale set:
-// its tags, without the system label carrying the set's own name. Tier
-// classes group sets by exactly this signature, so two overflow tiers for
-// the same jobs share it whatever their names are.
-func tagLabels(scaleSet params.ScaleSet) []string {
-	labels := make([]string, 0, len(scaleSet.Tags))
-	for _, tag := range scaleSet.Tags {
-		labels = append(labels, tag.Name)
-	}
-	return labels
-}
-
 type scaleSetListener struct {
 	// ctx is the global context for the worker
 	ctx context.Context
@@ -73,6 +61,16 @@ type scaleSetListener struct {
 	scaleSetHelper scaleSetHelper
 	messageSession *scalesets.MessageSession
 	tierOracle     *TierOracle
+
+	// lastAdvertised is the capacity the previous poll sent, for the
+	// transition log line; lastAvailable/lastAssigned/lastRunning are the
+	// broker statistics of the last message that carried any.
+	lastAdvertised   uint
+	advertisedLogged bool
+	lastAvailable    int
+	lastAssigned     int
+	lastRunning      int
+	hasCounts        bool
 
 	mux        sync.Mutex
 	running    atomic.Bool
@@ -116,6 +114,17 @@ func (l *scaleSetListener) Start() error {
 	l.messageSession = session
 	l.quit = make(chan struct{})
 	l.running.Store(true)
+	// The session creation answer carries a statistics snapshot when the
+	// broker has one. Seeding it matters most after a restart: without
+	// figures a set starts at zero assigned jobs, and a full preferred set
+	// would look free until its first message.
+	if stats := session.InitialStatistics(); stats != nil {
+		l.noteStatistics(stats)
+		if l.tierOracle != nil {
+			l.tierOracle.Report(scaleSet.Name, scaleSet.Enabled, scaleSet.MaxRunners,
+				stats.TotalAssignedJobs, stats.TotalRunningJobs, true)
+		}
+	}
 	l.loopExited = make(chan struct{})
 	go l.loop()
 
@@ -154,6 +163,30 @@ func (l *scaleSetListener) IsRunning() bool {
 	l.mux.Lock()
 	defer l.mux.Unlock()
 	return l.running.Load()
+}
+
+// noteStatistics records the broker counts of the newest statistics-bearing
+// answer. The fields it writes belong to the listener's lifecycle: they are
+// written in Start before the loop goroutine exists and afterwards inside
+// that goroutine only, so they need no locking of their own.
+func (l *scaleSetListener) noteStatistics(stats *params.RunnerScaleSetStatistic) {
+	if stats.TotalAvailableJobs != l.lastAvailable && l.advertisedLogged && l.lastAdvertised == 0 && l.hasCounts {
+		// The measurement this line serves: whether the broker still counts
+		// a waiting job for a set that reports zero. It fires for every
+		// change while the set reports zero, so the answer is visible in
+		// either direction.
+		slog.InfoContext(l.ctx, "broker statistics changed while reporting zero",
+			"scale_set", l.scaleSetHelper.GetScaleSet().Name,
+			"total_available", stats.TotalAvailableJobs,
+			"total_assigned", stats.TotalAssignedJobs,
+			"total_running", stats.TotalRunningJobs,
+			"previous_available", l.lastAvailable,
+			"advertised_capacity", l.lastAdvertised)
+	}
+	l.lastAvailable = stats.TotalAvailableJobs
+	l.lastAssigned = stats.TotalAssignedJobs
+	l.lastRunning = stats.TotalRunningJobs
+	l.hasCounts = true
 }
 
 // scaleSetIDLabel returns the database ID of the scale set as a string, for
@@ -287,9 +320,21 @@ func (l *scaleSetListener) loop() {
 			scaleSet := l.scaleSetHelper.GetScaleSet()
 			maxRunners := scaleSet.MaxRunners
 			advertised := maxRunners
-			labels := tagLabels(scaleSet)
 			if l.tierOracle != nil {
-				advertised = l.tierOracle.AdvertisedCapacity(scaleSet.Name, labels, maxRunners)
+				var reason string
+				advertised, reason = l.tierOracle.AdvertisedCapacity(scaleSet.Name, maxRunners)
+				if !l.advertisedLogged || advertised != l.lastAdvertised {
+					slog.InfoContext(l.ctx, "scale set advertised capacity",
+						"scale_set", scaleSet.Name,
+						"advertised_capacity", advertised,
+						"max_runners", maxRunners,
+						"reason", reason,
+						"total_available", l.lastAvailable,
+						"total_assigned", l.lastAssigned,
+						"total_running", l.lastRunning)
+					l.lastAdvertised = advertised
+					l.advertisedLogged = true
+				}
 			}
 			slog.DebugContext(l.ctx, "getting message", "last_message_id", l.lastMessageID, "max_runners", maxRunners, "advertised_capacity", advertised)
 			// Each poll attempt is bounded by the long poll client's own
@@ -323,14 +368,16 @@ func (l *scaleSetListener) loop() {
 			// Empty polls also prove the listener is alive; the broker holds
 			// the long poll for ~50s before returning a nil message.
 			metrics.ScaleSetListenerLastSuccess.WithLabelValues(l.scaleSetIDLabel()).SetToCurrentTime()
+			var assigned, running int
+			hasStats := false
+			if !msg.IsNil() && msg.Statistics != nil {
+				assigned = msg.Statistics.TotalAssignedJobs
+				running = msg.Statistics.TotalRunningJobs
+				hasStats = true
+				l.noteStatistics(msg.Statistics)
+			}
 			if l.tierOracle != nil {
-				assigned, running, hasStats := 0, 0, false
-				if !msg.IsNil() && msg.Statistics != nil {
-					assigned = msg.Statistics.TotalAssignedJobs
-					running = msg.Statistics.TotalRunningJobs
-					hasStats = true
-				}
-				l.tierOracle.Report(scaleSet.Name, labels, scaleSet.Enabled, maxRunners, assigned, running, hasStats)
+				l.tierOracle.Report(scaleSet.Name, scaleSet.Enabled, maxRunners, assigned, running, hasStats)
 			}
 			if !msg.IsNil() {
 				// Longpoll returns after 50 seconds. If no message arrives during that interval

@@ -14,7 +14,8 @@
 package scaleset
 
 import (
-	"sort"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,41 +27,90 @@ import (
 // listener silent for two full poll cycles is not answering.
 const listenerFreshness = 120 * time.Second
 
-// defaultNoTakerSeconds is the fleet owner's value of 27 Dec 2026: after 60
-// seconds without a taker every tier opens.
+// defaultNoTakerSeconds is the deadlock escape: after this long with a job
+// assigned and no runner taking it, every tier of the class opens.
 const defaultNoTakerSeconds = 60
+
+// The reasons a set opens or closes, in one place. They end up in the
+// listener's info log line every time a set's advertised capacity changes,
+// so the log alone shows whether the order is working and why.
+const (
+	// reasonNotTiered is a set no configured class lists: it always
+	// advertises its full maximum, exactly as without the feature.
+	reasonNotTiered = "not in any tier"
+	// reasonEarliestTier is a set in the earliest tier of its class.
+	reasonEarliestTier = "earliest tier"
+	// reasonFreePlaceEarlier closes a later tier: an earlier tier can
+	// still take jobs, so the set advertises only its assigned jobs.
+	reasonFreePlaceEarlier = "free place in earlier tier"
+	// reasonNoTaker opens every tier: a job has been assigned without a
+	// runner taking it for longer than the class's no-taker seconds.
+	reasonNoTaker = "job without a taker"
+	// reasonInterval opens a soft-closed set for one poll each time its
+	// configured interval has passed, so jobs only it can take get a
+	// chance to be assigned.
+	reasonInterval = "interval"
+)
+
+// reasonEarlierState is the state one earlier-tier set was found in during
+// the free-place scan; the opening reason is built from these.
+func reasonEarlierState(name, state string) string {
+	return fmt.Sprintf("%s %s", name, state)
+}
+
+const (
+	earlierFull      = "full"
+	earlierClosed    = "closed"
+	earlierSilent    = "silent"
+	earlierNoFigures = "no figures yet"
+)
 
 // tierSetState is the oracle's view of one scale set, fed by its listener
 // after every poll.
 type tierSetState struct {
-	enabled       bool
-	lastPoll      time.Time
+	enabled    bool
+	lastPoll   time.Time
+	maxRunners uint
+	// hasFigures is false until the first broker statistics arrive, from
+	// the session creation answer or from a message. A set without figures
+	// must not hold a later tier closed: it may be full, nobody knows.
+	hasFigures    bool
 	totalAssigned int
 	totalRunning  int
-	maxRunners    uint
 	// waitingSince is when this set's assigned-but-not-running count
 	// first became positive in the current unbroken stretch; the zero
 	// time means nothing is waiting.
 	waitingSince time.Time
+	// lastIntervalOpen is when this set last opened for one poll through
+	// its interval. Seeded at state creation so the count runs per set
+	// from its listener's start, never from the clock.
+	lastIntervalOpen time.Time
 }
 
-// TierOracle decides what capacity each scale set in a tiered label class
+// TierOracle decides what capacity each scale set in a tiered class
 // advertises to the GitHub broker on its long poll. It exists so that a
-// later overflow tier does not draw jobs while an earlier tier that can
-// take the same labels still has a free place. Every input comes from the
-// listeners themselves; the database is never read here, and MaxRunners in
-// the database is never written.
+// later overflow tier does not draw jobs while an earlier tier still has a
+// free place. Classes are exactly the scale sets listed in their tiers:
+// nothing is ever guessed from a name, and labels play no part. Every input
+// comes from the listeners themselves; the database is never read here, and
+// MaxRunners in the database is never written.
 type TierOracle struct {
-	mux     sync.Mutex
-	classes []oracleClass
+	mux sync.Mutex
+	// classes in configuration order; classOf maps a listed scale set name
+	// to its class. A name in two classes is a configuration error, so the
+	// map is unambiguous.
+	classes []*oracleClass
+	classOf map[string]*oracleClass
 	now     func() time.Time
 }
 
 type oracleClass struct {
-	labels  []string // sorted, for exact signature matching
-	tierOf  map[string]int
-	noTaker time.Duration
-	sets    map[string]*tierSetState
+	name      string
+	tiers     [][]string // ordered, earliest first
+	tierOf    map[string]int
+	openEvery map[string]time.Duration
+	noTaker   time.Duration
+	sets      map[string]*tierSetState
 }
 
 // NewTierOracle builds the oracle from configuration. A nil or empty class
@@ -70,15 +120,18 @@ func NewTierOracle(classes []config.CapacityTier) *TierOracle {
 	if len(classes) == 0 {
 		return nil
 	}
-	oracle := &TierOracle{now: time.Now}
+	oracle := &TierOracle{
+		classOf: map[string]*oracleClass{},
+		now:     time.Now,
+	}
 	for _, class := range classes {
-		labels := append([]string{}, class.Labels...)
-		sort.Strings(labels)
-		built := oracleClass{
-			labels:  labels,
-			tierOf:  map[string]int{},
-			sets:    map[string]*tierSetState{},
-			noTaker: time.Duration(class.NoTakerSeconds) * time.Second,
+		built := &oracleClass{
+			name:      class.Name,
+			tiers:     class.Tiers,
+			tierOf:    map[string]int{},
+			openEvery: map[string]time.Duration{},
+			noTaker:   time.Duration(class.NoTakerSeconds) * time.Second,
+			sets:      map[string]*tierSetState{},
 		}
 		if built.noTaker == 0 {
 			built.noTaker = defaultNoTakerSeconds * time.Second
@@ -86,6 +139,12 @@ func NewTierOracle(classes []config.CapacityTier) *TierOracle {
 		for tier, names := range class.Tiers {
 			for _, name := range names {
 				built.tierOf[name] = tier
+				oracle.classOf[name] = built
+			}
+		}
+		for name, seconds := range class.OpenEvery {
+			if seconds > 0 {
+				built.openEvery[name] = time.Duration(seconds) * time.Second
 			}
 		}
 		oracle.classes = append(oracle.classes, built)
@@ -93,46 +152,38 @@ func NewTierOracle(classes []config.CapacityTier) *TierOracle {
 	return oracle
 }
 
-func sameLabels(sortedA, b []string) bool {
-	sortedB := append([]string{}, b...)
-	sort.Strings(sortedB)
-	if len(sortedA) != len(sortedB) {
-		return false
+// ConfiguredNames returns every scale set name the configuration lists, for
+// the startup warning about names no existing scale set matches.
+func (o *TierOracle) ConfiguredNames() []string {
+	if o == nil {
+		return nil
 	}
-	for i := range sortedA {
-		if sortedA[i] != sortedB[i] {
-			return false
-		}
+	names := make([]string, 0, len(o.classOf))
+	for name := range o.classOf {
+		names = append(names, name)
 	}
-	return true
-}
-
-// classFor returns the class whose label signature exactly matches the
-// given labels, or nil. Classification is by the labels a job asks for and
-// the set carries, never by names in code.
-func (o *TierOracle) classFor(labels []string) *oracleClass {
-	for i := range o.classes {
-		if sameLabels(o.classes[i].labels, labels) {
-			return &o.classes[i]
-		}
-	}
-	return nil
+	return names
 }
 
 func (o *TierOracle) stateLocked(class *oracleClass, name string) *tierSetState {
 	state, ok := class.sets[name]
 	if !ok {
-		state = &tierSetState{}
+		state = &tierSetState{lastIntervalOpen: o.now()}
 		class.sets[name] = state
 	}
 	return state
 }
 
 // Report feeds one listener's freshest knowledge into the oracle: the set's
-// enabled flag, its maximum, and the broker statistics of the last message.
-// A poll without a message carries no new statistics and passes nil.
-func (o *TierOracle) Report(name string, labels []string, enabled bool, maxRunners uint, totalAssigned, totalRunning int, hasStatistics bool) {
-	class := o.classFor(labels)
+// enabled flag, its maximum, and the broker statistics of the last message
+// or of the session creation answer. A poll without a message carries no
+// new statistics and passes hasStatistics false. Every successful poll,
+// empty or not, proves the listener is answering.
+func (o *TierOracle) Report(name string, enabled bool, maxRunners uint, totalAssigned, totalRunning int, hasStatistics bool) {
+	if o == nil {
+		return
+	}
+	class := o.classOf[name]
 	if class == nil {
 		return
 	}
@@ -144,6 +195,7 @@ func (o *TierOracle) Report(name string, labels []string, enabled bool, maxRunne
 	state.lastPoll = now
 	state.maxRunners = maxRunners
 	if hasStatistics {
+		state.hasFigures = true
 		state.totalAssigned = totalAssigned
 		state.totalRunning = totalRunning
 	}
@@ -157,69 +209,97 @@ func (o *TierOracle) Report(name string, labels []string, enabled bool, maxRunne
 }
 
 // AdvertisedCapacity returns the number the listener must send as
-// X-ScaleSetMaxCapacity on its next poll for the named set.
+// X-ScaleSetMaxCapacity on its next poll for the named set, and the reason
+// for it in one of the constants above, for the transition log line.
 //
-//   - A set in the earliest tier, a set no class knows, and a set whose
-//     class lists it in no tier all advertise maxRunners (fail open).
-//   - A set in a later tier advertises only what it is running as long as
-//     an earlier tier that can take the same labels still has a free
-//     place: enabled, answering within two poll cycles, and holding fewer
-//     assigned jobs than its maximum.
-//   - Once every earlier tier is full, closed or not answering, the set
-//     advertises its full maxRunners.
-//   - Escape from deadlock: if any set in the class has a job assigned
-//     without a runner taking it for longer than the class's no-taker
-//     seconds, every tier advertises its full maxRunners.
-func (o *TierOracle) AdvertisedCapacity(name string, labels []string, maxRunners uint) uint {
+//   - A set no class lists, and a set in the earliest tier of its class,
+//     advertise maxRunners (fail open).
+//   - A set in a later tier advertises only its assigned jobs as long as
+//     an earlier tier still has a free place: enabled, answering within two
+//     poll cycles, holding figures, and holding fewer assigned jobs than
+//     its maximum. The assigned count covers running plus waiting jobs, so
+//     a runner still starting is already counted.
+//   - Once every earlier tier is full, closed, silent or without figures,
+//     the set advertises its full maxRunners.
+//   - Escape from deadlock: if any enabled and answering set in the class
+//     has a job assigned without a runner taking it for longer than the
+//     class's no-taker seconds, every tier advertises its full maxRunners.
+//   - A set with open_every configured opens for one poll each time the
+//     interval has passed even while an earlier tier has a free place.
+func (o *TierOracle) AdvertisedCapacity(name string, maxRunners uint) (uint, string) {
 	if o == nil {
-		return maxRunners
+		return maxRunners, reasonNotTiered
 	}
-	class := o.classFor(labels)
+	class := o.classOf[name]
 	if class == nil {
-		return maxRunners
+		return maxRunners, reasonNotTiered
 	}
-	tier, listed := class.tierOf[name]
-	if !listed || tier == 0 {
-		return maxRunners
-	}
+	tier := class.tierOf[name]
 	now := o.now()
 	o.mux.Lock()
 	defer o.mux.Unlock()
 
 	// The deadlock escape outranks every other consideration. Only a set
 	// that is enabled and still answering can hold a rescuable job: a dead
-	// or closed set opens the later tiers through the freshness rule
-	// already, and its frozen statistics must not fire the escape forever.
+	// or closed set opens the later tiers through the scan already, and
+	// its frozen statistics must not fire the escape forever.
 	for setName := range class.sets {
 		state := class.sets[setName]
 		if !state.enabled || now.Sub(state.lastPoll) > listenerFreshness {
 			continue
 		}
 		if !state.waitingSince.IsZero() && now.Sub(state.waitingSince) > class.noTaker {
-			return maxRunners
+			return maxRunners, fmt.Sprintf("%s in %s", reasonNoTaker, setName)
 		}
 	}
 
+	if tier == 0 {
+		return maxRunners, reasonEarliestTier
+	}
+
+	// Scan the earlier tiers in order, sets in configuration order, so the
+	// reason is deterministic when several states apply at once.
+	var states []string
+	freePlace := ""
+scan:
 	for earlier := 0; earlier < tier; earlier++ {
-		for setName, setTier := range class.tierOf {
-			if setTier != earlier {
-				continue
-			}
+		for _, setName := range class.tiers[earlier] {
 			state, known := class.sets[setName]
-			if !known || !state.enabled {
-				continue
-			}
-			if now.Sub(state.lastPoll) > listenerFreshness {
-				continue
-			}
-			if uint(state.totalAssigned) < state.maxRunners {
-				// An earlier tier can still take the same labels: stay
-				// soft-closed, advertising only what this set is running.
-				self := o.stateLocked(class, name)
-				running := uint(self.totalRunning)
-				return running
+			switch {
+			case !known || !state.enabled:
+				states = append(states, reasonEarlierState(setName, earlierClosed))
+			case now.Sub(state.lastPoll) > listenerFreshness:
+				states = append(states, reasonEarlierState(setName, earlierSilent))
+			case !state.hasFigures:
+				states = append(states, reasonEarlierState(setName, earlierNoFigures))
+			case uint(state.totalAssigned) < state.maxRunners:
+				freePlace = setName
+				break scan
+			default:
+				states = append(states, reasonEarlierState(setName, earlierFull))
 			}
 		}
 	}
-	return maxRunners
+	if freePlace == "" {
+		return maxRunners, "earlier tiers: " + strings.Join(states, ", ")
+	}
+
+	// An earlier tier can still take jobs. The interval opening is the one
+	// exception: one poll at full maximum each time it has passed.
+	if interval, ok := class.openEvery[name]; ok {
+		self := o.stateLocked(class, name)
+		if now.Sub(self.lastIntervalOpen) >= interval {
+			self.lastIntervalOpen = now
+			return maxRunners, reasonInterval
+		}
+	}
+
+	self := o.stateLocked(class, name)
+	advertise := uint(self.totalAssigned)
+	if !self.hasFigures {
+		advertise = 0
+	} else if advertise > maxRunners {
+		advertise = maxRunners
+	}
+	return advertise, fmt.Sprintf("%s (%s)", reasonFreePlaceEarlier, freePlace)
 }

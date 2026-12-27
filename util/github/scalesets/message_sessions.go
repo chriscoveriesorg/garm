@@ -64,6 +64,13 @@ func (m *MessageSession) MessageQueueAccessToken() string {
 	return m.session.MessageQueueAccessToken
 }
 
+// InitialStatistics is the assigned-count snapshot returned at session creation.
+func (m *MessageSession) InitialStatistics() *params.RunnerScaleSetStatistic {
+	m.mux.Lock()
+	defer m.mux.Unlock()
+	return m.session.Statistics
+}
+
 func (m *MessageSession) LastError() error {
 	return m.lastErr
 }

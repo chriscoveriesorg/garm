@@ -125,6 +125,19 @@ func (c *Controller) loadAllScaleSets() error {
 			continue
 		}
 	}
+
+	if c.tierOracle != nil {
+		existing := map[string]bool{}
+		for _, sSet := range scaleSets {
+			existing[sSet.Name] = true
+		}
+		for _, name := range c.tierOracle.ConfiguredNames() {
+			if !existing[name] {
+				slog.WarnContext(c.ctx, "capacity_tier lists a scale set that does not exist here",
+					"scale_set_name", name)
+			}
+		}
+	}
 	return nil
 }
 

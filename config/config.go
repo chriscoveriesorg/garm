@@ -22,7 +22,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -96,43 +95,34 @@ type Config struct {
 	CapacityTiers []CapacityTier `toml:"capacity_tier,omitempty" json:"capacity_tier,omitempty"`
 }
 
-// CapacityTier classes order scale sets into overflow tiers for one label
-// signature. The classification is by the labels a job asks for, never by
-// names in code: a scale set belongs to the class whose Labels exactly match
-// its own. Tiers are tried front to back; a set in a later tier advertises
-// only the jobs it is running as long as an earlier tier that can take the
-// same labels still has a free place, and its full MaxRunners once the
-// earlier ones are full, closed or not answering. Without any capacity_tier
-// section GARM advertises exactly what it advertises today.
+// CapacityTier classes order scale sets into overflow tiers. A class is
+// exactly the scale sets listed in its Tiers: nothing is guessed from a
+// name, and labels play no part in the classification. Tiers are tried
+// front to back; a set in a later tier advertises only its assigned jobs
+// as long as an earlier tier still has a free place, and its full
+// MaxRunners once the earlier ones are full, closed, not answering or
+// without figures. Without any capacity_tier section GARM advertises
+// exactly what it advertises today.
 type CapacityTier struct {
-	// Name is documentation only; matching is by Labels.
+	// Name is documentation only.
 	Name string `toml:"name" json:"name"`
-	// Labels is the exact label signature of the scale sets in this class.
-	Labels []string `toml:"labels" json:"labels"`
 	// Tiers lists scale set names tier by tier, earliest first. Every set
-	// in one tier is equivalent; a set absent from every tier of its class
-	// is treated as belonging to the earliest tier (fail open).
+	// in one tier is equivalent; a set absent from every tier is treated
+	// as belonging to the earliest tier (fail open).
 	Tiers [][]string `toml:"tiers" json:"tiers"`
 	// NoTakerSeconds is how long a job in this class may stay assigned
 	// without a runner taking it before every tier opens fully. Zero uses
 	// the default of 60 seconds.
 	NoTakerSeconds int `toml:"no_taker_seconds,omitempty" json:"no_taker_seconds,omitempty"`
+	// OpenEvery gives, per scale set name, an interval in seconds. While
+	// the set is soft-closed it still advertises its full maximum for one
+	// poll each time the interval has passed, so jobs that only this set
+	// can take get a chance to be assigned. A set without an entry never
+	// does.
+	OpenEvery map[string]int `toml:"open_every,omitempty" json:"open_every,omitempty"`
 }
 
 func (c CapacityTier) Validate() error {
-	if len(c.Labels) == 0 {
-		return fmt.Errorf("capacity_tier %q: labels must not be empty", c.Name)
-	}
-	seen := map[string]bool{}
-	for _, label := range c.Labels {
-		if label == "" {
-			return fmt.Errorf("capacity_tier %q: empty label", c.Name)
-		}
-		if seen[label] {
-			return fmt.Errorf("capacity_tier %q: duplicate label %q", c.Name, label)
-		}
-		seen[label] = true
-	}
 	if len(c.Tiers) == 0 {
 		return fmt.Errorf("capacity_tier %q: at least one tier is required", c.Name)
 	}
@@ -153,6 +143,14 @@ func (c CapacityTier) Validate() error {
 	}
 	if c.NoTakerSeconds < 0 {
 		return fmt.Errorf("capacity_tier %q: no_taker_seconds must not be negative", c.Name)
+	}
+	for name, seconds := range c.OpenEvery {
+		if seconds <= 0 {
+			return fmt.Errorf("capacity_tier %q: open_every for %q must be positive", c.Name, name)
+		}
+		if !names[name] {
+			return fmt.Errorf("capacity_tier %q: open_every for %q, which is in no tier", c.Name, name)
+		}
 	}
 	return nil
 }
@@ -197,18 +195,19 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	classSignatures := map[string]string{}
+	tieredSets := map[string]string{}
 	for _, class := range c.CapacityTiers {
 		if err := class.Validate(); err != nil {
 			return err
 		}
-		labels := append([]string{}, class.Labels...)
-		sort.Strings(labels)
-		signature := strings.Join(labels, ",")
-		if other, dup := classSignatures[signature]; dup {
-			return fmt.Errorf("capacity_tier %q: same labels as %q", class.Name, other)
+		for _, tier := range class.Tiers {
+			for _, name := range tier {
+				if other, dup := tieredSets[name]; dup {
+					return fmt.Errorf("capacity_tier %q: scale set %q is also in %q: a set in two classes is a configuration error", class.Name, name, other)
+				}
+				tieredSets[name] = class.Name
+			}
 		}
-		classSignatures[signature] = class.Name
 	}
 
 	return nil

@@ -14,205 +14,354 @@
 package scaleset
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/cloudbase/garm/config"
 )
 
-// The test topology mirrors a production fleet of four overflow tiers
-// with every name and label anonymized: an on-premise set first, a
-// second on-premise set, two small-office sets together, and a final
-// overflow set. The shapes (seven ordinary runner labels, per-tier
-// maxima) are real; the assigned/running counts are the test's own
-// control data.
-var ordinaryLabels = []string{"self-hosted", "Linux", "X64", "own-ci", "ci-cd", "compile", "rust"}
-
+// The test topology mirrors a four-tier overflow order with generic names:
+// an early fast tier, a second tier, a third tier of two equivalent sets,
+// and a late overflow tier. A second class covers a different runner size.
 func testClasses() []config.CapacityTier {
 	return []config.CapacityTier{
 		{
-			Name:   "large",
-			Labels: ordinaryLabels,
+			Name: "large",
 			Tiers: [][]string{
 				{"fast-org"},
 				{"second-org"},
-				{"spare-a-org", "spare-b-org"},
+				{"office-a-org", "office-b-org"},
 				{"overflow-org"},
+			},
+		},
+		{
+			Name: "small",
+			Tiers: [][]string{
+				{"fast-small"},
+				{"second-small"},
 			},
 		},
 	}
 }
 
-func report(oracle *TierOracle, name string, enabled bool, maxRunners uint, assigned, running int) {
-	oracle.Report(name, ordinaryLabels, enabled, maxRunners, assigned, running, true)
+func oracleWithClock(classes []config.CapacityTier) (*TierOracle, *time.Time) {
+	oracle := NewTierOracle(classes)
+	if oracle == nil {
+		return nil, nil
+	}
+	fakeNow := time.Now()
+	oracle.now = func() time.Time { return fakeNow }
+	return oracle, &fakeNow
 }
 
-func TestNoOracleKeepsExactTodayBehaviour(t *testing.T) {
-	t.Parallel()
-	var oracle *TierOracle
-	if got := oracle.AdvertisedCapacity("overflow-org", ordinaryLabels, 3); got != 3 {
-		t.Fatalf("nil oracle must advertise maxRunners, got %d", got)
-	}
-	if NewTierOracle(nil) != nil {
-		t.Fatal("empty class list must yield a nil oracle")
+func advertise(t *testing.T, oracle *TierOracle, name string, maxRunners uint) uint {
+	t.Helper()
+	advertised, _ := oracle.AdvertisedCapacity(name, maxRunners)
+	return advertised
+}
+
+func TestUnconfiguredOracleIsNil(t *testing.T) {
+	if oracle := NewTierOracle(nil); oracle != nil {
+		t.Fatal("an empty class list must yield a nil oracle: exact-today behavior")
 	}
 }
 
-func TestSetInNoClassKeepsExactTodayBehaviour(t *testing.T) {
-	t.Parallel()
-	oracle := NewTierOracle(testClasses())
-	// A small set carries only a small-job label: no class knows it.
-	if got := oracle.AdvertisedCapacity("second-small", []string{"small-job"}, 2); got != 2 {
-		t.Fatalf("set outside every class must advertise maxRunners, got %d", got)
-	}
-	// A large set the config does not list fails open, in the earliest tier.
-	if got := oracle.AdvertisedCapacity("unlisted-org", ordinaryLabels, 3); got != 3 {
+func TestUnlistedSetAdvertisesFullMaximum(t *testing.T) {
+	oracle, _ := oracleWithClock(testClasses())
+	got := advertise(t, oracle, "never-configured", 5)
+	if got != 5 {
 		t.Fatalf("unlisted set must fail open, got %d", got)
 	}
 }
 
-func TestEarliestTierAlwaysAdvertisesFull(t *testing.T) {
-	t.Parallel()
-	oracle := NewTierOracle(testClasses())
-	report(oracle, "fast-org", true, 3, 0, 0)
-	if got := oracle.AdvertisedCapacity("fast-org", ordinaryLabels, 3); got != 3 {
-		t.Fatalf("tier 1 must always advertise full, got %d", got)
+func TestLaterTierSoftClosesWhileEarlierTierHasAFreePlace(t *testing.T) {
+	oracle, _ := oracleWithClock(testClasses())
+	oracle.Report("fast-org", true, 3, 1, 1, true)
+	oracle.Report("overflow-org", true, 4, 1, 1, true)
+
+	got := advertise(t, oracle, "overflow-org", 4)
+	if got != 1 {
+		t.Fatalf("soft-closed set advertises its assigned jobs, got %d", got)
 	}
 }
 
-func TestLaterTierSoftClosesWhileEarlierTierHasAFreePlace(t *testing.T) {
-	t.Parallel()
-	oracle := NewTierOracle(testClasses())
-	// fast-org (tier 1) is enabled, answering, and holds 1 of 3: two free places.
-	report(oracle, "fast-org", true, 3, 1, 1)
-	// overflow-org (tier 4) is running one job of its own already.
-	report(oracle, "overflow-org", true, 3, 1, 1)
-	if got := oracle.AdvertisedCapacity("overflow-org", ordinaryLabels, 3); got != 1 {
-		t.Fatalf("later tier must advertise only what it is running (1), got %d", got)
+func TestSoftCloseCountsWaitingJobsNotOnlyRunning(t *testing.T) {
+	oracle, _ := oracleWithClock(testClasses())
+	oracle.Report("fast-org", true, 3, 1, 1, true)
+	// Two assigned, none running yet: both are starting. Reporting the
+	// running count here would report zero and invite more assignments
+	// exactly while the runners are booting.
+	oracle.Report("overflow-org", true, 4, 2, 0, true)
+
+	got := advertise(t, oracle, "overflow-org", 4)
+	if got != 2 {
+		t.Fatalf("soft-closed set must advertise assigned, not running, got %d", got)
 	}
 }
 
 func TestSoftCloseReportsZeroOnAnIdleSet(t *testing.T) {
-	t.Parallel()
-	oracle := NewTierOracle(testClasses())
-	report(oracle, "fast-org", true, 3, 0, 0)
-	report(oracle, "overflow-org", true, 3, 0, 0)
-	// The value 0 is the correct closed state: it is transmitted literally
-	// (proven in both clients) and means "assign me nothing new".
-	if got := oracle.AdvertisedCapacity("overflow-org", ordinaryLabels, 3); got != 0 {
-		t.Fatalf("idle soft-closed set must advertise 0, got %d", got)
+	oracle, _ := oracleWithClock(testClasses())
+	oracle.Report("fast-org", true, 3, 0, 0, true)
+	oracle.Report("overflow-org", true, 4, 0, 0, true)
+
+	got := advertise(t, oracle, "overflow-org", 4)
+	if got != 0 {
+		t.Fatalf("idle soft-closed set must advertise exactly 0, got %d", got)
 	}
 }
 
 func TestLaterTierOpensWhenEarlierTiersAreFull(t *testing.T) {
-	t.Parallel()
-	oracle := NewTierOracle(testClasses())
-	// Every earlier tier at its maximum: no free place anywhere.
-	report(oracle, "fast-org", true, 3, 3, 3)
-	report(oracle, "second-org", true, 12, 12, 12)
-	report(oracle, "spare-a-org", true, 1, 1, 1)
-	report(oracle, "spare-b-org", true, 3, 3, 3)
-	report(oracle, "overflow-org", true, 3, 0, 0)
-	if got := oracle.AdvertisedCapacity("overflow-org", ordinaryLabels, 3); got != 3 {
-		t.Fatalf("all earlier tiers full must open the overflow fully, got %d", got)
+	oracle, _ := oracleWithClock(testClasses())
+	oracle.Report("fast-org", true, 3, 3, 3, true)
+	oracle.Report("second-org", true, 12, 12, 12, true)
+	oracle.Report("office-a-org", true, 2, 2, 2, true)
+	oracle.Report("office-b-org", true, 2, 2, 2, true)
+	oracle.Report("overflow-org", true, 4, 0, 0, true)
+
+	got := advertise(t, oracle, "overflow-org", 4)
+	if got != 4 {
+		t.Fatalf("all earlier tiers full: the overflow must open fully, got %d", got)
 	}
 }
 
 func TestLaterTierOpensWhenAnEarlierTierIsClosed(t *testing.T) {
-	t.Parallel()
-	oracle := NewTierOracle(testClasses())
-	// fast-org disabled: it cannot take anything whatever its numbers say.
-	report(oracle, "fast-org", false, 3, 0, 0)
-	report(oracle, "second-org", true, 12, 12, 12)
-	report(oracle, "spare-a-org", true, 1, 1, 1)
-	report(oracle, "spare-b-org", true, 3, 3, 3)
-	report(oracle, "overflow-org", true, 3, 0, 0)
-	if got := oracle.AdvertisedCapacity("overflow-org", ordinaryLabels, 3); got != 3 {
-		t.Fatalf("a closed earlier tier must open the overflow, got %d", got)
+	oracle, _ := oracleWithClock(testClasses())
+	oracle.Report("fast-org", false, 3, 1, 1, true) // disabled
+	oracle.Report("second-org", true, 12, 12, 12, true)
+	oracle.Report("office-a-org", true, 2, 2, 2, true)
+	oracle.Report("office-b-org", true, 2, 2, 2, true)
+	oracle.Report("overflow-org", true, 4, 0, 0, true)
+
+	got := advertise(t, oracle, "overflow-org", 4)
+	if got != 4 {
+		t.Fatalf("closed earlier tiers must not hold the overflow closed, got %d", got)
 	}
 }
 
-func TestLaterTierOpensWhenAnEarlierTierIsNotAnswering(t *testing.T) {
-	t.Parallel()
-	oracle := NewTierOracle(testClasses())
-	oracle.now = func() time.Time { return time.Now() }
-	// fast-org's last poll is two freshness windows old: not answering.
-	// Report with a backdated clock, then advance.
-	base := time.Now()
-	oracle.now = func() time.Time { return base.Add(-2 * listenerFreshness) }
-	report(oracle, "fast-org", true, 3, 0, 0)
-	oracle.now = func() time.Time { return base }
-	report(oracle, "second-org", true, 12, 12, 12)
-	report(oracle, "spare-a-org", true, 1, 1, 1)
-	report(oracle, "spare-b-org", true, 3, 3, 3)
-	report(oracle, "overflow-org", true, 3, 0, 0)
-	if got := oracle.AdvertisedCapacity("overflow-org", ordinaryLabels, 3); got != 3 {
-		t.Fatalf("a silent earlier tier must open the overflow, got %d", got)
+func TestLaterTierOpensWhenAnEarlierTierStopsAnswering(t *testing.T) {
+	oracle, now := oracleWithClock(testClasses())
+	oracle.Report("fast-org", true, 3, 1, 1, true)
+	oracle.Report("second-org", true, 12, 12, 12, true)
+	oracle.Report("office-a-org", true, 2, 2, 2, true)
+	oracle.Report("office-b-org", true, 2, 2, 2, true)
+	oracle.Report("overflow-org", true, 4, 0, 0, true)
+
+	// fast-org falls silent: its last successful poll ages beyond two
+	// poll cycles while the others keep reporting.
+	*now = now.Add(3 * time.Minute)
+	oracle.Report("second-org", true, 12, 12, 12, true)
+	oracle.Report("office-a-org", true, 2, 2, 2, true)
+	oracle.Report("office-b-org", true, 2, 2, 2, true)
+	oracle.Report("overflow-org", true, 4, 0, 0, true)
+
+	got := advertise(t, oracle, "overflow-org", 4)
+	if got != 4 {
+		t.Fatalf("a silent earlier tier must not hold the overflow closed, got %d", got)
+	}
+}
+
+func TestSetWithoutFiguresDoesNotHoldLaterTiersClosed(t *testing.T) {
+	oracle, _ := oracleWithClock(testClasses())
+	// After a restart the first empty poll proves fast-org answers but
+	// carries no statistics. It may be full; nobody knows. It must not
+	// count as a free place.
+	oracle.Report("fast-org", true, 3, 0, 0, false)
+	oracle.Report("overflow-org", true, 4, 0, 0, true)
+
+	got := advertise(t, oracle, "overflow-org", 4)
+	if got != 4 {
+		t.Fatalf("a set without figures must not hold the overflow closed, got %d", got)
+	}
+}
+
+func TestSeededStatisticsAfterRestartCloseTheOverflowAgain(t *testing.T) {
+	oracle, _ := oracleWithClock(testClasses())
+	oracle.Report("fast-org", true, 3, 0, 0, false)
+	oracle.Report("overflow-org", true, 4, 0, 0, true)
+	if got := advertise(t, oracle, "overflow-org", 4); got != 4 {
+		t.Fatalf("before figures: overflow must be open, got %d", got)
+	}
+
+	// The session creation answer or the first message carries figures:
+	// fast-org has a free place and the overflow closes again.
+	oracle.Report("fast-org", true, 3, 1, 1, true)
+	got := advertise(t, oracle, "overflow-org", 4)
+	if got != 0 {
+		t.Fatalf("with figures showing a free place the overflow must close, got %d", got)
 	}
 }
 
 func TestNoTakerEscapeOpensEveryTier(t *testing.T) {
-	t.Parallel()
-	oracle := NewTierOracle(testClasses())
-	base := time.Now()
-	// fast-org has a free place, so overflow-org would soft-close...
-	report(oracle, "fast-org", true, 3, 1, 0)
-	report(oracle, "overflow-org", true, 3, 0, 0)
-	if got := oracle.AdvertisedCapacity("overflow-org", ordinaryLabels, 3); got != 0 {
-		t.Fatalf("setup: expected soft-close at 0, got %d", got)
+	oracle, now := oracleWithClock(testClasses())
+	oracle.Report("fast-org", true, 3, 1, 1, true)
+	oracle.Report("overflow-org", true, 4, 1, 1, true)
+	if got := advertise(t, oracle, "overflow-org", 4); got != 1 {
+		t.Fatalf("soft-closed before the escape, got %d", got)
 	}
-	// ...but fast-org's one assigned job has not been taken for over 60
-	// seconds while its listener keeps answering normally: its runner
-	// infrastructure is suspect, and every tier opens. The fresh report
-	// below is what a healthy listener does; the waiting stretch runs
-	// unbroken from the first report.
-	oracle.now = func() time.Time { return base.Add(2 * time.Minute) }
-	report(oracle, "fast-org", true, 3, 1, 0)
-	if got := oracle.AdvertisedCapacity("overflow-org", ordinaryLabels, 3); got != 3 {
-		t.Fatalf("60s without a taker must open every tier, got %d", got)
-	}
-	// And tier 2 sees the same opening.
-	if got := oracle.AdvertisedCapacity("second-org", ordinaryLabels, 12); got != 12 {
-		t.Fatalf("the escape is class-wide, tier 2 must open too, got %d", got)
+
+	// A job sits assigned to fast-org without a runner taking it. The set
+	// is enabled and answering - a rescuable job. After 60 seconds every
+	// tier opens.
+	oracle.Report("fast-org", true, 3, 2, 1, true)
+	*now = now.Add(61 * time.Second)
+	oracle.Report("fast-org", true, 3, 2, 1, true)
+	oracle.Report("overflow-org", true, 4, 1, 1, true)
+
+	got := advertise(t, oracle, "overflow-org", 4)
+	if got != 4 {
+		t.Fatalf("60 seconds without a taker must open every tier, got %d", got)
 	}
 }
 
-func TestNoTakerResetsWhenTheJobStarts(t *testing.T) {
-	t.Parallel()
-	oracle := NewTierOracle(testClasses())
-	report(oracle, "fast-org", true, 3, 1, 0)
-	report(oracle, "overflow-org", true, 3, 0, 0)
-	// The job starts: assigned == running, the waiting stretch ends.
-	report(oracle, "fast-org", true, 3, 1, 1)
-	// 90 seconds keeps fast-org's poll inside the 120 s freshness window while
-	// still clearing the 60 s no-taker span, so this test pins exactly the
-	// reset and not a borderline clock.
-	oracle.now = func() time.Time { return time.Now().Add(90 * time.Second) }
-	report(oracle, "fast-org", true, 3, 1, 1)
-	if got := oracle.AdvertisedCapacity("overflow-org", ordinaryLabels, 3); got != 0 {
-		t.Fatalf("with the job taken the soft-close must hold, got %d", got)
+func TestNoTakerEscapeIgnoresDeadSets(t *testing.T) {
+	oracle, now := oracleWithClock(testClasses())
+	oracle.Report("fast-org", true, 3, 2, 1, true) // one waiting
+	oracle.Report("overflow-org", true, 4, 1, 1, true)
+
+	// fast-org dies with a job still waiting in its frozen statistics.
+	// That must not fire the escape forever; it already opens the later
+	// tiers through the silent rule.
+	*now = now.Add(3 * time.Minute)
+	oracle.Report("overflow-org", true, 4, 1, 1, true)
+
+	got := advertise(t, oracle, "overflow-org", 4)
+	if got != 4 {
+		t.Fatalf("silent earlier tier opens the overflow anyway, got %d", got)
+	}
+	_, reason := oracle.AdvertisedCapacity("overflow-org", 4)
+	if strings.Contains(reason, reasonNoTaker) {
+		t.Fatalf("a dead set must not fire the no-taker escape, reason %q", reason)
 	}
 }
 
-func TestLargeAndSmallClassesStayApart(t *testing.T) {
-	t.Parallel()
-	classes := append(testClasses(), config.CapacityTier{
-		Name:   "small",
-		Labels: []string{"small-job"},
-		Tiers:  [][]string{{"fast-small"}, {"second-small"}},
-	})
-	oracle := NewTierOracle(classes)
-	// The small class's tier 1 is full - but that must not touch the large
-	// class at all: overflow-org still soft-closes because large tier 1 is free.
-	oracle.Report("fast-small", []string{"small-job"}, true, 2, 2, 2, true)
-	report(oracle, "fast-org", true, 3, 1, 1)
-	report(oracle, "overflow-org", true, 3, 0, 0)
-	if got := oracle.AdvertisedCapacity("overflow-org", ordinaryLabels, 3); got != 0 {
-		t.Fatalf("small-class state must not leak into the large class, got %d", got)
+func TestNoTakerEscapeResetsWhenTheJobStarts(t *testing.T) {
+	oracle, now := oracleWithClock(testClasses())
+	oracle.Report("fast-org", true, 3, 2, 1, true)
+	*now = now.Add(30 * time.Second)
+	// The runner takes the job before the 60 seconds pass.
+	oracle.Report("fast-org", true, 3, 2, 2, true)
+	*now = now.Add(61 * time.Second)
+	oracle.Report("fast-org", true, 3, 2, 2, true)
+	oracle.Report("overflow-org", true, 4, 1, 1, true)
+
+	got := advertise(t, oracle, "overflow-org", 4)
+	if got != 1 {
+		t.Fatalf("the escape must reset when the job starts, got %d", got)
 	}
-	// And within the small class the full tier 1 does open tier 2.
-	oracle.Report("second-small", []string{"small-job"}, true, 2, 0, 0, true)
-	if got := oracle.AdvertisedCapacity("second-small", []string{"small-job"}, 2); got != 2 {
-		t.Fatalf("small tier 2 must open when its own tier 1 is full, got %d", got)
+}
+
+func TestClassesStayApart(t *testing.T) {
+	oracle, _ := oracleWithClock(testClasses())
+	// The small class's early tier is full. That must not open the large
+	// overflow, and the large free place must not close second-small.
+	oracle.Report("fast-small", true, 2, 2, 2, true)
+	oracle.Report("fast-org", true, 3, 0, 0, true)
+	oracle.Report("overflow-org", true, 4, 1, 1, true)
+	oracle.Report("second-small", true, 2, 1, 1, true)
+
+	if got := advertise(t, oracle, "overflow-org", 4); got != 1 {
+		t.Fatalf("the large overflow answers to the large class only, got %d", got)
+	}
+	if got := advertise(t, oracle, "second-small", 2); got != 2 {
+		t.Fatalf("fast-small full must open second-small fully, got %d", got)
+	}
+}
+
+func TestIntervalOpensOnePollAndClosesAgain(t *testing.T) {
+	classes := testClasses()
+	classes[0].OpenEvery = map[string]int{"second-org": 300}
+	oracle, now := oracleWithClock(classes)
+	oracle.Report("fast-org", true, 3, 0, 0, true)
+	oracle.Report("second-org", true, 12, 1, 1, true)
+
+	if got := advertise(t, oracle, "second-org", 12); got != 1 {
+		t.Fatalf("soft-closed inside the interval, got %d", got)
+	}
+
+	*now = now.Add(301 * time.Second)
+	oracle.Report("fast-org", true, 3, 0, 0, true)
+	oracle.Report("second-org", true, 12, 1, 1, true)
+
+	opened, reason := oracle.AdvertisedCapacity("second-org", 12)
+	if opened != 12 {
+		t.Fatalf("the interval must open one poll at full maximum, got %d", opened)
+	}
+	if !strings.Contains(reason, reasonInterval) {
+		t.Fatalf("the opening must name the interval reason, got %q", reason)
+	}
+	// The opening is consumed; the very next poll soft-closes again.
+	if got := advertise(t, oracle, "second-org", 12); got != 1 {
+		t.Fatalf("after one open poll the set must close again, got %d", got)
+	}
+}
+
+func TestSetWithoutIntervalNeverOpens(t *testing.T) {
+	oracle, now := oracleWithClock(testClasses())
+	oracle.Report("fast-org", true, 3, 0, 0, true)
+	oracle.Report("overflow-org", true, 4, 1, 1, true)
+
+	*now = now.Add(time.Hour)
+	oracle.Report("fast-org", true, 3, 0, 0, true)
+	oracle.Report("overflow-org", true, 4, 1, 1, true)
+
+	if got := advertise(t, oracle, "overflow-org", 4); got != 1 {
+		t.Fatalf("a set without open_every must never open on an interval, got %d", got)
+	}
+}
+
+// TestRecordedMessageSequence drives the oracle with a sequence of broker
+// answers in the shape the listener actually sees them: empty long polls
+// carrying nothing, and messages carrying statistics. The figures are
+// control data of the test.
+func TestRecordedMessageSequence(t *testing.T) {
+	oracle, now := oracleWithClock(testClasses())
+	type poll struct {
+		name     string
+		max      uint
+		assigned int
+		running  int
+		hasStats bool
+		want     uint
+		advance  time.Duration
+	}
+	sequence := []poll{
+		// Startup: both sets answer their first empty polls. fast-org has
+		// no figures, so the overflow cannot close.
+		{name: "fast-org", max: 3, hasStats: false, advance: 0},
+		{name: "overflow-org", max: 4, hasStats: false, want: 4, advance: 50 * time.Second},
+		// The first message on fast-org: one job assigned and running.
+		// Its figures now hold the overflow closed.
+		{name: "fast-org", max: 3, assigned: 1, running: 1, hasStats: true, advance: 50 * time.Second},
+		{name: "overflow-org", max: 4, hasStats: false, want: 0, advance: 50 * time.Second},
+		// fast-org fills up completely.
+		{name: "fast-org", max: 3, assigned: 3, running: 3, hasStats: true, advance: 50 * time.Second},
+		{name: "overflow-org", max: 4, hasStats: false, want: 4, advance: 50 * time.Second},
+		// Work drains; empty polls again.
+		{name: "fast-org", max: 3, assigned: 1, running: 1, hasStats: true, advance: 50 * time.Second},
+		{name: "overflow-org", max: 4, assigned: 0, running: 0, hasStats: true, want: 0, advance: 50 * time.Second},
+	}
+	for step, p := range sequence {
+		*now = now.Add(p.advance)
+		oracle.Report(p.name, true, p.max, p.assigned, p.running, p.hasStats)
+		if p.name == "overflow-org" {
+			if got := advertise(t, oracle, "overflow-org", 4); got != p.want {
+				t.Fatalf("step %d: overflow advertises %d, want %d", step, got, p.want)
+			}
+		}
+	}
+}
+
+// TestDivergentLabelsDoNotMatter pins cifb's remedy for the label-matching
+// failure: classification uses only the configured tier lists, so two sets
+// whose real label lists differ - one carries extra accelerator or host
+// labels the others lack - are still ordered against each other. The
+// oracle never sees labels at all.
+func TestDivergentLabelsDoNotMatter(t *testing.T) {
+	oracle, _ := oracleWithClock(testClasses())
+	oracle.Report("fast-org", true, 3, 1, 1, true)
+	oracle.Report("overflow-org", true, 4, 1, 1, true)
+	if got := advertise(t, oracle, "overflow-org", 4); got != 1 {
+		t.Fatalf("classification is by tier list alone, got %d", got)
 	}
 }
